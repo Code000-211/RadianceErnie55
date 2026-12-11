@@ -892,4 +892,63 @@ TEST(ernie_situ_gated_had_quant_omits_ff_bf16_unless_calib_or_refused) {
     }
 }
 
+TEST(ernie_moe_router_y_and_logits_stay_live_past_shared_and_lat_q) {
+    auto has_read = [](const RecOp* o, rad_buf buf) {
+        return o && buf && std::find(o->reads.begin(), o->reads.end(), buf) != o->reads.end();
+    };
+    /* 1. BF16 router (!router_direct_bf16): w.logits is kept live across lat_q.op and shared.down.op. */
+    {
+        RadBuilder b;
+        ernie_encs(b);
+        MoeRig mr;
+        REQUIRE_EQ(mr.declare(&b, ernie_geom(), 1), RAD_OK);
+        const ErnieMoe& m = mr.layers[0];
+        CHECK(!m.router_iq8r);
+        CHECK(!m.router_direct_bf16);
+        CHECK(!m.split_proj);
+        REQUIRE(m.w.logits != 0);
+        const RecOp* lq = b.op_of(m.lat_q.op);
+        const RecOp* sd = b.op_of(m.shared.down.op);
+        CHECK(has_read(lq, m.w.logits));
+        CHECK(has_read(sd, m.w.logits));
+    }
+    /* 2. IQ8R router without bf16 router_ernie_topk, AND split_proj_ok with unresolved all_gather:
+     * decl_fc1() precedes decl_shared() while split_proj stays false, so BOTH router_y and
+     * logits must stay attached to shared.down.op (after lat_q.op). */
+    {
+        struct EnvGuard {
+            const char* prev = nullptr;
+            EnvGuard() {
+                prev = std::getenv("RADIANCE_ERNIE_SPLIT_PROJ");
+                setenv("RADIANCE_ERNIE_SPLIT_PROJ", "1", 1);
+            }
+            ~EnvGuard() {
+                if (prev) setenv("RADIANCE_ERNIE_SPLIT_PROJ", prev, 1);
+                else unsetenv("RADIANCE_ERNIE_SPLIT_PROJ");
+            }
+        } guard;
+        RadBuilder b;
+        ernie_encs(b);
+        b.encs.push_back({ "ernie_router", rad_enc_iq8r() });
+        b.refuse_dtype.insert({ "router_ernie_topk", "bf16" });
+        b.refuse.insert("all_gather");
+        Geom g = ernie_geom(4, 0, 256);
+        g.attn_world = 4;
+        MoeRig mr;
+        REQUIRE_EQ(mr.declare(&b, g, 1), RAD_OK);
+        const ErnieMoe& m = mr.layers[0];
+        CHECK(m.router_iq8r);
+        CHECK(!m.router_direct_bf16);
+        CHECK(!m.split_proj);
+        REQUIRE(m.w.router_y != 0 && m.w.logits != 0);
+        CHECK(m.shared.down.op > m.lat_q.op);
+        const RecOp* lq = b.op_of(m.lat_q.op);
+        const RecOp* sd = b.op_of(m.shared.down.op);
+        CHECK(has_read(lq, m.w.router_y));
+        CHECK(has_read(lq, m.w.logits));
+        CHECK(has_read(sd, m.w.router_y));
+        CHECK(has_read(sd, m.w.logits));
+    }
+}
+
 RAD_TEST_MAIN()

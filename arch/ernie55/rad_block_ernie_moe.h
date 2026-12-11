@@ -966,10 +966,19 @@ struct ErnieMoe {
                               RAD_NOWEIGHTS),
                     { w.out, w.sout }, { w.out });
         if (!op_add) return RAD_E_INVAL;
-        /* Keep deep_pipe tail reorders (step_pre_moe(tail) router_y + shared.step(tail) sgu/sff)
-         * non-aliasing in per-layer buffer plans. */
-        if (w.router_y && lat_q.op)
-            RAD_ARCH_TRY(rad_op_reads(b, lat_q.op, &w.router_y, 1));
+        /* Keep deep_pipe tail reorders (step_pre_moe(tail) router_y/logits + shared.step sgu/sff)
+         * non-aliasing in per-layer buffer plans, even when decl_fc1() precedes decl_shared(). */
+        {
+            rad_buf rkeep[2];
+            int nr = 0;
+            if (router_iq8r && w.router_y) rkeep[nr++] = w.router_y;
+            if (w.logits) rkeep[nr++] = w.logits;
+            if (nr > 0) {
+                if (lat_q.op) RAD_ARCH_TRY(rad_op_reads(b, lat_q.op, rkeep, nr));
+                if (!split_proj && shared.down.op)
+                    RAD_ARCH_TRY(rad_op_reads(b, shared.down.op, rkeep, nr));
+            }
+        }
         {
             rad_buf sh_keep[4];
             int n_sh = 0;
