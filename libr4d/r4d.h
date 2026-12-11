@@ -259,6 +259,16 @@ void r4d_ar_oneshot_2rank_exact(long peer_scratch, long my_scratch, long peer_fl
                                 long seq_ctrs, long slot_stride16, long inp, long out, long n_elem,
                                 long dtype, long stream, long nblocks, long nthreads, long drain,
                                 long acq, long stage = 0, long chain = 0);
+// Lossless 12.125-bit DPP16 exponent-delta (coded_u4) 2-rank one-shot all-reduce (bf16 only,
+// n_elem % 64 == 0). Preserves exact BF16 bits (-0.0f, subnormals, +-Inf, NaN via 0xFF spill)
+// and sums rank 0 + rank 1 in ascending rank order.
+void r4d_ar_oneshot_2rank_coded_u4(long peer_scratch, long my_scratch, long peer_flags,
+                                   long my_flags, long seq_ctrs, long slot_stride_bytes,
+                                   long inp, long out, long n_elem, long dtype, long rank,
+                                   long stream, long nblocks, long nthreads, long drain, long acq,
+                                   long stage = 0, long chain = 0);
+int  r4d_ar_coded_u4_2rank_ok(long n_elem, long dtype, long slot_stride_bytes);
+long r4d_ar_coded_u4_2rank_bytes(long n_elem);
 // Same topology, with the wire payload Walsh-Hadamard rotated and quantised to 6 bits per element
 // in groups of 64 (plus a bf16 scale per group). Lossy; bf16 / fp16 payload only. loc_pack is this
 // rank's own packed copy, so the reduce folds exactly the bytes it sent.
@@ -267,6 +277,14 @@ void r4d_ar_oneshot_2rank_wht6(long peer_scratch, long my_scratch, long peer_fla
                                long scale_off_bytes, long inp, long out, long n_elem, long dtype,
                                long stream, long nblocks, long nthreads, long drain, long acq,
                                long stage = 0);
+// Zero-spill, wave-barriered 12-bit WHT-64 2-rank one-shot all-reduce (bf16 / fp16, n_elem % 64 == 0).
+void r4d_ar_oneshot_2rank_wht12(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
+                                long seq_ctrs, long slot_stride_bytes, long inp, long out,
+                                long n_elem, long dtype, long rank, long stream, long nblocks,
+                                long nthreads, long drain, long acq, long stage = 0,
+                                long chain = 0);
+int  r4d_ar_wht12_2rank_ok(long n_elem, long dtype, long slot_stride_bytes);
+long r4d_ar_wht12_2rank_bytes(long n_elem);
 // The exact all-reduce of `y` [M][n] bf16 with hc_write as its epilogue: h[r][c*n + i] +=
 // inj[r][c] * y[r][i] over the reduced y, byte-identical to all_reduce then hc_write. `irow` and
 // `hrow` are the pitches of inj [M][hc] and h [M][hc*n] in elements; y is tight. A non-zero `gate`
