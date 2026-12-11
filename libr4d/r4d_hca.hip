@@ -482,6 +482,7 @@ struct HcaAttnMeta {
     long q_r, q_h, o_r, o_h, comp_p, raw_p, raw_t;
     long cbt_r, cbt_c, rbt_r, rbt_c, pos_s, sink_s, used_s;
     float scale;
+    int _pad;
 };
 
 __device__ __forceinline__ void load16_bf16(const uint16_t* p, float out[16]) {

@@ -36,9 +36,9 @@ __device__ float* partials(uint16_t* x, long row, long pitch) {
 struct InX {
     uint16_t* x;
     long xp;
-    int chunks;
+    long chunks;
     __device__ float* at(long row, int j, int chunk) const {
-        return partials(x, row, xp) + j * chunks + chunk;
+        return partials(x, row, xp) + (long)j * chunks + chunk;
     }
     __device__ void pad(long, int, int) const {}
 };
@@ -686,7 +686,7 @@ int pre_body(const RadArgs* a, RadStream stream) {
     const int chunks = (hc * n + kChunkCols - 1) / kChunkCols;
     const bool split =
         n == 4096 && hc == 4 && rows <= 65535 && (hc * (hc + 2) + 1) * chunks * 4 + 2 <= n * 2;
-    const InX in{ (uint16_t*)x.data, (long)x.stride[0], chunks };
+    const InX in{ (uint16_t*)x.data, (long)x.stride[0], (long)chunks };
     if (split) {
         const int rc = emit_partials(stream, h, fn, in, n, hc, 0, chunks, rows, chain);
         if (rc < 0) return rc;
@@ -984,7 +984,7 @@ int pre_nq_body(const RadArgs* a, RadStream stream) {
     if (((uintptr_t)q.data & 3u) != 0u || (q.stride[0] & 3) != 0) return RAD_E_STRIDE;
     const bool chain = gen_geti_or(a, "chain", 0) != 0 && gen_chain_rows_ok(rows);
     const int chunks = hc * n / kChunkCols;
-    const InX in{ (uint16_t*)x.data, (long)x.stride[0], chunks };
+    const InX in{ (uint16_t*)x.data, (long)x.stride[0], (long)chunks };
     const int rc = emit_partials(stream, h, fn, in, n, hc, 0, chunks, rows, chain);
     if (rc < 0) return rc;
     const int eps_outside = (int)(gen_geti_or(a, "eps_outside", 0) != 0);
