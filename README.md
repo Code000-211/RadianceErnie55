@@ -39,8 +39,7 @@ models:
     host-pool-mib: 112640
     copyless-residents: true
     weights-disk-tier: false
-    tp-wire: wht6
-    tp-wire-min-kb: 16
+    tp-wire: exact
     prefix-cache-mib: 0
     prefix-cache-ttl: 0
     num-speculative-tokens: 7
