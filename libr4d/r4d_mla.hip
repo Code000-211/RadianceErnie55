@@ -3,8 +3,8 @@
  * materializes per-head K/V in the growing cache. */
 #include <hip/hip_runtime.h>
 #include "r4d_args.h"
-#include "r4d_chain.h"
 #include "r4d_common.h"
+#include "r4d_chain.h"
 #include "r4d_emit.h"
 #include "r4d_fp8_wmma.h"
 #include "r4d_gdn_wmma.h"
@@ -99,28 +99,37 @@ __global__ __launch_bounds__(128) void project_absorb_wmma(
     const int n = lane & 15, hh = lane >> 4;
     const uint16_t* const wh = w + ((long)head * m.w_stride + m.w_offset) * m.wp + col0;
 
-    __shared__ __align__(16) uint16_t s_wt[64 * kPitch];
+    __shared__ __align__(16) uint16_t s_wt[2][64 * kPitch];
     mla_v8f acc[4];
 #pragma unroll
     for (int mr = 0; mr < 4; ++mr)
 #pragma unroll
         for (int e = 0; e < 8; ++e) acc[mr][e] = 0.0f;
 
-    for (int k0 = 0; k0 < HD; k0 += 16) {
-        /* Load w[k0..k0+15, col0..col0+63] and transpose into s_wt[64, 16] (padded). */
-        const int r = tid >> 3;          /* 0..15 (k offset) */
-        const int q = tid & 7;           /* 0..7  (8-col chunk) */
-        const uint4 v = *(const uint4*)(wh + (long)(k0 + r) * m.wp + 8 * q);
+    const int r = tid >> 3;          /* 0..15 (k offset) */
+    const int q = tid & 7;           /* 0..7  (8-col chunk) */
+    auto stage_w = [&](int buf, uint4 v) __attribute__((always_inline)) {
         const unsigned u4[4] = { v.x, v.y, v.z, v.w };
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            s_wt[(8 * q + 2 * i) * kPitch + r]     = (uint16_t)(u4[i] & 0xffffu);
-            s_wt[(8 * q + 2 * i + 1) * kPitch + r] = (uint16_t)(u4[i] >> 16);
+            s_wt[buf][(8 * q + 2 * i) * kPitch + r]     = (uint16_t)(u4[i] & 0xffffu);
+            s_wt[buf][(8 * q + 2 * i + 1) * kPitch + r] = (uint16_t)(u4[i] >> 16);
         }
-        __syncthreads();
+    };
+    uint4 v_cur = *(const uint4*)(wh + (long)r * m.wp + 8 * q);
+    stage_w(0, v_cur);
+    lds_barrier();
+
+    for (int step = 0; step < HD / 16; ++step) {
+        const int k0  = step * 16;
+        const int cur = step & 1;
+        const int nxt = cur ^ 1;
+        uint4 v_nxt = make_uint4(0u, 0u, 0u, 0u);
+        if (step + 1 < HD / 16)
+            v_nxt = *(const uint4*)(wh + (long)(k0 + 16 + r) * m.wp + 8 * q);
 
         const mla_v8s af = __builtin_bit_cast(
-            mla_v8s, *(const uint4*)(s_wt + (wave * 16 + n) * kPitch + 8 * hh));
+            mla_v8s, *(const uint4*)(s_wt[cur] + (wave * 16 + n) * kPitch + 8 * hh));
 #pragma unroll
         for (int mr = 0; mr < 4; ++mr) {
             const int row = m0 + mr * 16 + n;
@@ -134,7 +143,10 @@ __global__ __launch_bounds__(128) void project_absorb_wmma(
             }
             acc[mr] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af, bf, acc[mr]);
         }
-        __syncthreads();
+        if (step + 1 < HD / 16) {
+            stage_w(nxt, v_nxt);
+            lds_barrier();
+        }
     }
 
 #pragma unroll

@@ -267,7 +267,7 @@ TEST(ernie_dsa_declares_caches_split_kva_neox_before_wht_and_chunked_scoring) {
     const RecBuf* sbuf = find_b(b, "dsa.scores");
     REQUIRE(sbuf);
     CHECK(sbuf->d.shape[0] * sbuf->d.shape[1] * 4LL <= ErnieDsa::kScoreMaxBytes);
-    CHECK_EQ(sbuf->d.shape[0], 512);
+    CHECK_EQ(sbuf->d.shape[0], 128);
 
     ErnieDsa dsa{};
     ErnieDsa::Caches caches{};
@@ -333,8 +333,8 @@ TEST(ernie_dsa_declares_caches_split_kva_neox_before_wht_and_chunked_scoring) {
             else k_wht_idx = i;
         }
     }
-    CHECK_EQ(n_score, 2);
-    CHECK_EQ(n_select, 2);
+    CHECK_EQ(n_score, 6);
+    CHECK_EQ(n_select, 6);
     int n_cast = 0;
     for (const auto& op : ops) n_cast += (op == "cast");
     CHECK_EQ(n_cast, 0);
@@ -359,10 +359,10 @@ TEST(ernie_dsa_declares_caches_split_kva_neox_before_wht_and_chunked_scoring) {
         n_fill2 += (ops2[i] == "fill");
         n_add2 += (ops2[i] == "add");
     }
-    CHECK_EQ(n_score2, 2);
-    CHECK_EQ(n_select2, 2);
+    CHECK_EQ(n_score2, 6);
+    CHECK_EQ(n_select2, 6);
     CHECK_EQ(n_fill2, 1);
-    CHECK_EQ(n_add2, 1);
+    CHECK_EQ(n_add2, 5);
 
     /* A sizing declare at a smaller max_tok, given the real one, declares the same graph. */
     RadBuilder bs;

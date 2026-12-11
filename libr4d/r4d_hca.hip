@@ -842,42 +842,88 @@ __device__ __forceinline__ const void* hca_union_key(
     return (const uint16_t*)m.raw_kv + p * m.raw_p + (long)off * m.raw_t;
 }
 
+template <bool RAW_I8 = false>
+__device__ __forceinline__ void hca_union_key_pair(
+    const HcaSrc::Meta& m, int s, int first, int p_nc, int p_wlo, int total, int k,
+    const void*& ra, const void*& rb) {
+    /* Fast path: consecutive raw window keys in the same block share a single raw_bt lookup. */
+    if (k >= p_nc && k + 1 < total && m.bs_shift >= 0) {
+        const int tok = p_wlo + (k - p_nc) - first;
+        if (tok >= 0 && tok + 1 < m.raw_blocks * m.bs && ((tok & m.bs_mask) != m.bs_mask)) {
+            const int blk = tok >> m.bs_shift;
+            const int off = tok & m.bs_mask;
+            const long p = (long)m.raw_bt[(long)s * m.rbt_r + (long)blk * m.rbt_c];
+            if (p >= 0 && p < m.raw_pages) {
+                if constexpr (RAW_I8) {
+                    const int8_t* p0 = (const int8_t*)m.raw_kv + p * m.raw_p + (long)off * m.raw_t;
+                    ra = p0;
+                    rb = p0 + m.raw_t;
+                } else {
+                    const uint16_t* p0 = (const uint16_t*)m.raw_kv + p * m.raw_p + (long)off * m.raw_t;
+                    ra = p0;
+                    rb = p0 + m.raw_t;
+                }
+                return;
+            }
+            ra = nullptr;
+            rb = nullptr;
+            return;
+        }
+    }
+    ra = hca_union_key<RAW_I8>(m, s, first, p_nc, p_wlo, total, k);
+    rb = hca_union_key<RAW_I8>(m, s, first, p_nc, p_wlo, total, k + 1);
+}
+
 template <int HEADS, int QROWS, int SINK, bool SPLIT = false, bool RAW_I8 = false>
 __device__ __forceinline__ void hca_attn_wmma_multirow_body(
     HcaSrc::Meta M, float* __restrict__ scratch, int n_splits) {
     static_assert((HEADS == 16 && QROWS == 4) || (HEADS == 32 && QROWS == 2),
                   "HEADS * QROWS must equal 64 (16x4 or 32x2)");
     constexpr int kD = r4d_lmqa::kD, kDQ = r4d_lmqa::kDQ;
-    constexpr int kVS = 32;                   /* 16 f16 keys per dim row, XOR-swizzled (16 KiB) */
+    constexpr int kVS = 32;                   /* 16 f16 keys per dim row, XOR-swizzled */
+    constexpr int kGrpB = 8 * kVS + 16;       /* 272 B per 8-dim group (eliminates rot/rhi muxes) */
     constexpr int kKS = kD * 2 + 16;          /* 1040 bytes per key row */
     constexpr int kHPerRow = HEADS / 16;      /* 1 for H=16, 2 for H=32 */
 
-    /* Alias s_k (16.6 KiB) and s_x (16.4 KiB) + swizzled s_vt (16.4 KiB) -> 33.0 KiB total LDS,
-     * fitting 3 workgroups (24 waves/CU) per 128 KiB WGP instead of 2 workgroups (16 waves/CU). */
-    __shared__ union {
+    /* Single LDS struct: s_vt (17.4 KiB) + s_k (16.6 KiB) + unaliased s_x (16.4 KiB) + s_ok/s_row
+     * = 50.6 KiB (< 64 KiB -> same 2 WGs/WGP occupancy as VGPR-limited 16-wave kernel),
+     * eliminating Barrier #3 (4 -> 3 barriers/tile) and 96 B of private scratch spills! */
+    __shared__ struct {
+        uint4  s_vt[(kD / 8) * kGrpB / 16];
         uint4  s_k[16 * kKS / 16];
         float4 s_x[16 * 32 * 2];
-    } u_kx;
-    __shared__ uint4  s_vt[kD * kVS / 16];
-    __shared__ int    s_ok[16];
+        int    s_ok[16];
+        int    s_gs[QROWS], s_gfirst[QROWS], s_gnc[QROWS], s_gwlo[QROWS], s_gwhi[QROWS], s_gvalid[QROWS];
+    } lds;
 
-    const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
-    const int wg_grp = wave >> 2, sl = wave & 3;
-    const int rg = wg_grp / kHPerRow, hg = wg_grp % kHPerRow;
+    const int tid = (int)threadIdx.x, lane = tid & 31;
+    const int wave   = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int wg_grp = __builtin_amdgcn_readfirstlane(wave >> 2);
+    const int sl     = __builtin_amdgcn_readfirstlane(wave & 3);
+    const int rg     = __builtin_amdgcn_readfirstlane(wg_grp / kHPerRow);
+    const int hg     = __builtin_amdgcn_readfirstlane(wg_grp % kHPerRow);
     const int n = lane & 15, hh = lane >> 4;
     const int head = hg * 16 + n;
     const int r0 = (int)blockIdx.x * QROWS;
     const int my_r = r0 + rg;
     const r4d_lmqa::Common& C = M.c;
 
-    int gs[QROWS], gfirst[QROWS], gnc[QROWS], gwlo[QROWS], gwhi[QROWS];
-    bool gvalid[QROWS];
-#pragma unroll
-    for (int g = 0; g < QROWS; ++g)
-        gvalid[g] = hca_row_bounds(M, r0 + g, &gs[g], &gfirst[g], &gnc[g], &gwlo[g], &gwhi[g]);
+    if (tid < QROWS) {
+        int s, first, nc, wlo, whi;
+        const bool ok = hca_row_bounds(M, r0 + tid, &s, &first, &nc, &wlo, &whi);
+        lds.s_gs[tid]     = s;
+        lds.s_gfirst[tid] = first;
+        lds.s_gnc[tid]    = nc;
+        lds.s_gwlo[tid]   = wlo;
+        lds.s_gwhi[tid]   = whi;
+        lds.s_gvalid[tid] = ok ? 1 : 0;
+    }
+    lds_barrier();
 
-    const bool my_valid = gvalid[rg];
-    const int my_nc = gnc[rg], my_wlo = gwlo[rg], my_whi = gwhi[rg];
+    const bool my_valid = __builtin_amdgcn_readfirstlane(lds.s_gvalid[rg]) != 0;
+    const int my_nc     = __builtin_amdgcn_readfirstlane(lds.s_gnc[rg]);
+    const int my_wlo    = __builtin_amdgcn_readfirstlane(lds.s_gwlo[rg]);
+    const int my_whi    = __builtin_amdgcn_readfirstlane(lds.s_gwhi[rg]);
 
     r4d_lmqa::v8s_t qf[kDQ / 16];
     if (my_valid) {
@@ -900,21 +946,20 @@ __device__ __forceinline__ void hca_attn_wmma_multirow_body(
     const float sscale = C.scale * 1.4426950408889634f;
     float m = -__builtin_inff(), l = 0.0f;
 
-    unsigned char* kb = (unsigned char*)&u_kx;
-    unsigned char* vb = (unsigned char*)s_vt;
+    unsigned char* kb = (unsigned char*)lds.s_k;
+    unsigned char* vb = (unsigned char*)lds.s_vt;
     /* Wave-owned key pair: 16 waves = 8 key pairs x 2 halves of 256 dims (32 lanes x 8 bf16 =
      * 512 B contiguous coalesced load per key + wave-uniform scalar page-table lookup!). */
-    const int kp  = wave >> 1;
+    const int kp  = __builtin_amdgcn_readfirstlane(wave >> 1);
     const int ch  = (wave & 1) * 32 + lane;
-    const int rot = lane & 3;
-    const int rhi = (lane >> 2) & 1;
     const int v_phys_hh = hh ^ ((n >> 2) & 1);
-    unsigned* vt_base = (unsigned*)(vb + (ch * 8) * kVS);
-    const unsigned char* va = vb + (sl * kDQ + n) * kVS + v_phys_hh * 16;
+    unsigned* vt_base = (unsigned*)(vb + ch * kGrpB);
+    const unsigned char* va = vb + (sl * (kDQ / 8) + (n >> 3)) * kGrpB + (n & 7) * kVS + v_phys_hh * 16;
+    constexpr int kVaStep = 2 * kGrpB;
 
     auto pack_bf16_f16 = [](float fa, float fb) __attribute__((always_inline)) -> unsigned {
-        if (fa == fa) fa = __builtin_fminf(__builtin_fmaxf(fa, -65504.0f), 65504.0f);
-        if (fb == fb) fb = __builtin_fminf(__builtin_fmaxf(fb, -65504.0f), 65504.0f);
+        fa = __builtin_fminf(__builtin_fmaxf(fa, -65504.0f), 65504.0f);
+        fb = __builtin_fminf(__builtin_fmaxf(fb, -65504.0f), 65504.0f);
         return __builtin_bit_cast(unsigned, __builtin_amdgcn_cvt_pkrtz(fa, fb));
     };
 
@@ -923,26 +968,32 @@ __device__ __forceinline__ void hca_attn_wmma_multirow_body(
         int pick = -1;
 #pragma unroll
         for (int g = 0; g < QROWS; ++g)
-            if (gvalid[g] && !(done_mask & (1u << g))) { pick = g; break; }
+            if (lds.s_gvalid[g] && !(done_mask & (1u << g))) { pick = g; break; }
         if (pick < 0) break;
 
-        const int ps = gs[pick], pfirst = gfirst[pick];
-        int p_nc = gnc[pick], p_wlo = gwlo[pick], p_whi = gwhi[pick];
+        const int ps     = __builtin_amdgcn_readfirstlane(lds.s_gs[pick]);
+        const int pfirst = __builtin_amdgcn_readfirstlane(lds.s_gfirst[pick]);
+        int p_nc  = __builtin_amdgcn_readfirstlane(lds.s_gnc[pick]);
+        int p_wlo = __builtin_amdgcn_readfirstlane(lds.s_gwlo[pick]);
+        int p_whi = __builtin_amdgcn_readfirstlane(lds.s_gwhi[pick]);
         unsigned pass_mask = 1u << pick;
 #pragma unroll
         for (int g = 0; g < QROWS; ++g) {
-            if (g <= pick || !gvalid[g] || (done_mask & (1u << g)) || gs[g] != ps) continue;
-            const int nlo = min(p_wlo, gwlo[g]);
-            const int nhi = max(p_whi, gwhi[g]);
+            if (g <= pick || !lds.s_gvalid[g] || (done_mask & (1u << g)) || lds.s_gs[g] != ps) continue;
+            const int nlo = min(p_wlo, lds.s_gwlo[g]);
+            const int nhi = max(p_whi, lds.s_gwhi[g]);
             if (nhi - nlo <= M.window + 32) {
-                p_nc = max(p_nc, gnc[g]);
+                p_nc = max(p_nc, lds.s_gnc[g]);
                 p_wlo = nlo;
                 p_whi = nhi;
                 pass_mask |= (1u << g);
             }
         }
+        p_nc  = __builtin_amdgcn_readfirstlane(p_nc);
+        p_wlo = __builtin_amdgcn_readfirstlane(p_wlo);
+        p_whi = __builtin_amdgcn_readfirstlane(p_whi);
         done_mask |= pass_mask;
-        const bool my_active = (pass_mask & (1u << rg)) != 0;
+        const bool my_active = __builtin_amdgcn_readfirstlane((int)((pass_mask & (1u << rg)) != 0)) != 0;
         const int total = p_nc + max(0, p_whi - p_wlo);
         const int nkt = total > 0 ? (total + 15) / 16 : 0;
         const int split = SPLIT ? (int)blockIdx.y : 0;
@@ -953,8 +1004,9 @@ __device__ __forceinline__ void hca_attn_wmma_multirow_body(
         bool oka = false, okb = false;
         auto fetch = [&](int kt) __attribute__((always_inline)) {
             const int k = kt * 16 + 2 * kp;
-            const void* ra = hca_union_key<RAW_I8>(M, ps, pfirst, p_nc, p_wlo, total, k);
-            const void* rb = hca_union_key<RAW_I8>(M, ps, pfirst, p_nc, p_wlo, total, k + 1);
+            const void* ra = nullptr;
+            const void* rb = nullptr;
+            hca_union_key_pair<RAW_I8>(M, ps, pfirst, p_nc, p_wlo, total, k, ra, rb);
             oka = ra != nullptr;
             okb = rb != nullptr;
             if constexpr (RAW_I8) {
@@ -978,8 +1030,8 @@ __device__ __forceinline__ void hca_attn_wmma_multirow_body(
             *(r4d_u32x4*)(kb + (2 * kp) * kKS + ch * 16)     = pa;
             *(r4d_u32x4*)(kb + (2 * kp + 1) * kKS + ch * 16) = pb;
             if (ch == 0) {
-                s_ok[2 * kp]     = oka;
-                s_ok[2 * kp + 1] = okb;
+                lds.s_ok[2 * kp]     = oka;
+                lds.s_ok[2 * kp + 1] = okb;
             }
             {
                 const unsigned ia[4] = {pa[0], pa[1], pa[2], pa[3]};
@@ -995,21 +1047,9 @@ __device__ __forceinline__ void hca_attn_wmma_multirow_body(
                 const int col0 = kp;
                 const int col1 = kp ^ 4;
 #pragma unroll
-                for (int t = 0; t < 4; ++t) {
-                    const int idx0 = (t + rot) & 3;
-                    const unsigned lo = (rot == 0) ? d[t]
-                                      : (rot == 1) ? d[(t + 1) & 3]
-                                      : (rot == 2) ? d[(t + 2) & 3]
-                                                   : d[(t + 3) & 3];
-                    const unsigned hi = (rot == 0) ? d[4 + t]
-                                      : (rot == 1) ? d[4 + ((t + 1) & 3)]
-                                      : (rot == 2) ? d[4 + ((t + 2) & 3)]
-                                                   : d[4 + ((t + 3) & 3)];
-                    const int dst_a = (rhi ? (4 + idx0) : idx0) * (kVS / 4) + (rhi ? col1 : col0);
-                    const int dst_b = (rhi ? idx0 : (4 + idx0)) * (kVS / 4) + (rhi ? col0 : col1);
-                    vt_base[dst_a] = rhi ? hi : lo;
-                    vt_base[dst_b] = rhi ? lo : hi;
-                }
+                for (int t = 0; t < 4; ++t) vt_base[t * (kVS / 4) + col0] = d[t];
+#pragma unroll
+                for (int t = 0; t < 4; ++t) vt_base[(4 + t) * (kVS / 4) + col1] = d[4 + t];
             }
             lds_barrier();
             if (kt + 1 < kt_hi) fetch(kt + 1);
@@ -1022,35 +1062,30 @@ __device__ __forceinline__ void hca_attn_wmma_multirow_body(
             for (int c = 0; c < kDQ / 16; ++c)
                 sacc = r4d_lmqa::lmqa_wmma_bf16(
                     __builtin_bit_cast(r4d_lmqa::v8s_t, *(const uint4*)(ka + c * 32)), qf[c], sacc);
-            lds_barrier();   /* all waves done with u_kx.s_k before writing u_kx.s_x */
-            u_kx.s_x[(wave * 2 + 0) * 32 + lane] = make_float4(sacc[0], sacc[1], sacc[2], sacc[3]);
-            u_kx.s_x[(wave * 2 + 1) * 32 + lane] = make_float4(sacc[4], sacc[5], sacc[6], sacc[7]);
+            /* s_x is unaliased from s_k -> write directly without a pre-s_x barrier! */
+            lds.s_x[(wave * 2 + 0) * 32 + lane] = make_float4(sacc[0], sacc[1], sacc[2], sacc[3]);
+            lds.s_x[(wave * 2 + 1) * 32 + lane] = make_float4(sacc[4], sacc[5], sacc[6], sacc[7]);
             lds_barrier();
 
             if (!my_active) continue;
 
             float tot[8];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float v[8];
-                if (j == sl) {
+            for (int e = 0; e < 8; ++e) tot[e] = sacc[e];
 #pragma unroll
-                    for (int e = 0; e < 8; ++e) v[e] = sacc[e];
-                } else {
-                    const float4 a = u_kx.s_x[((wg_grp * 4 + j) * 2 + 0) * 32 + lane];
-                    const float4 b = u_kx.s_x[((wg_grp * 4 + j) * 2 + 1) * 32 + lane];
-                    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
-                    v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
-                }
-#pragma unroll
-                for (int e = 0; e < 8; ++e) tot[e] = j == 0 ? v[e] : tot[e] + v[e];
+            for (int step = 1; step < 4; ++step) {
+                const int j = (sl + step) & 3;
+                const float4 a = lds.s_x[((wg_grp * 4 + j) * 2 + 0) * 32 + lane];
+                const float4 b = lds.s_x[((wg_grp * 4 + j) * 2 + 1) * 32 + lane];
+                tot[0] += a.x; tot[1] += a.y; tot[2] += a.z; tot[3] += a.w;
+                tot[4] += b.x; tot[5] += b.y; tot[6] += b.z; tot[7] += b.w;
             }
 
             float sv[8], mx = -__builtin_inff();
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const int k_idx = kt * 16 + 8 * hh + e;
-                bool ok = s_ok[8 * hh + e] != 0;
+                bool ok = lds.s_ok[8 * hh + e] != 0;
                 if (ok) {
                     if (k_idx < p_nc) {
                         ok = (k_idx < my_nc);
@@ -1082,7 +1117,7 @@ __device__ __forceinline__ void hca_attn_wmma_multirow_body(
 #pragma unroll
             for (int c = 0; c < kDQ / 16; ++c)
                 o[c] = r4d_lmqa::lmqa_wmma_f16(
-                    __builtin_bit_cast(r4d_lmqa::v8h_t, *(const uint4*)(va + c * 16 * kVS)), pf, o[c]);
+                    __builtin_bit_cast(r4d_lmqa::v8h_t, *(const uint4*)(va + c * kVaStep)), pf, o[c]);
         }
     }
 
