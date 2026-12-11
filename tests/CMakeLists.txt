@@ -398,6 +398,7 @@ foreach(t ${RAD_TESTS})
                                  ${CMAKE_SOURCE_DIR}/core/mm/media.cpp
                                  ${CMAKE_SOURCE_DIR}/core/server/adapters/nemotron35.cpp
                                  ${CMAKE_SOURCE_DIR}/core/server/oai.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/server/ttc.cpp
                                  ${CMAKE_SOURCE_DIR}/core/server/documents.cpp)
       # Exercise the actual request parser without pulling the unrelated core runtime into the
       # recording-builder test. Unused completion/response helpers are discarded at link time.
