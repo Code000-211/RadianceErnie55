@@ -1098,7 +1098,8 @@ std::vector<std::string> lint_step(const RadBuilder& b, const std::vector<const 
                     /* A GEMM's input is read as contiguous rows unless the kernel takes row pitches
                      * (`gemm_nt_q` / `gemm_nt_q_short` over i8/fp8 codes and scales). */
                     const int64_t width = d.rank ? d.shape[d.rank - 1] : 0;
-                    const bool q_pitched = (o->op == "gemm_nt_q" || o->op == "gemm_nt_q_short") &&
+                    const bool q_pitched = (o->op == "gemm_nt_q" || o->op == "gemm_nt_q_short" ||
+                                            o->op == "gemm_nt_q_multi") &&
                         (pstr(o, "dtype") == "i8a8" || pstr(o, "dtype") == "i8a8h" ||
                          pstr(o, "dtype") == "fp8a8" || pstr(o, "dtype") == "fp8a8f32");
                     if (k == 0 && !q_pitched && o->op.rfind("gemm_nt", 0) == 0 && od.cols > 0 &&

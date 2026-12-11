@@ -1853,6 +1853,10 @@ static const RadConstraint cGemmNtQMultiI8[] = {
     C_GE("M", 1), C_LE("M", 16), C_DIV("K", 128), C_DIV("N0", 16), C_EQ("group", R4D_I8_GROUP),
     C_IN("dtype", "i8a8 i8a8h"),
 };
+static const RadConstraint cGemmNtQMultiIq8r[] = {
+    C_GE("M", 1), C_LE("M", 64), C_DIV("K", R4D_I8_GROUP_WIDE), C_DIV("N0", 16),
+    C_EQ("group", R4D_I8_GROUP_WIDE), C_IN("dtype", "i8a8 i8a8h"),
+};
 static const RadConstraint cGemmNtI8A8Tiled[] = {
     C_DIV("K", R4D_I8_GROUP), C_DIV("N", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP),
     C_IN("dtype", "i8a8 i8a8h"),
@@ -4694,6 +4698,12 @@ ROW_DEV_NOTUNE("gemm_i8a8_multi_m16", "gemm_nt_q_multi", "gemm",
     "gemm_i8a8_nt_m16's: i8 A with an f32 scale per (row, 128 K), i8 W with a bf16 scale per ROW per 128 K, bf16 C",
     R4D_PRIO_ONLY, cGemmNtQMultiI8, r4d_rad_gemm_i8a8_multi, nullptr, r4d_rad_layout_i8_multi, r4d_rad_relayout_i8_multi, nullptr, r4d_rad_unrelayout_i8_multi),
 
+ROW_DEV_NOTUNE("gemm_iq8r_multi_m16", "gemm_nt_q_multi", "gemm",
+    "up to five gemm_iq8r_nt_m16 K-parallel tiles in one launch at group 256 (M <= 64, NT = 1..4)",
+    "M <= 64; K a multiple of 256; each N a multiple of 16; every y 16-byte aligned",
+    "gemm_iq8r_nt_m16's: i8 A with an f32 scale per (row, 256 K), i8 W with a bf16 scale per ROW per 256 K, bf16 C",
+    R4D_PRIO_ONLY, cGemmNtQMultiIq8r, r4d_rad_gemm_i8a8_multi, nullptr, r4d_rad_layout_i8_multi, r4d_rad_relayout_i8_multi, nullptr, r4d_rad_unrelayout_i8_multi),
+
 ROW_DEV_NOTUNE("gemm_i8a8_tiled", "gemm_nt_q", "gemm",
     "the int8 prefill GEMM: a 128x128 tile with the iu8 WMMA and the weight's scale per row, eight a lane a tile in the fold",
     "any M; K and N multiples of 128",
@@ -5979,7 +5989,7 @@ extern "C" int rad_kernel_chain(int i) {
                 "add_rmsnorm_bf16",
                 "dflash_conv_had_quant_i8g_bf16", "dflash_conv_add_rmsnorm_bf16",
         /* several int8 linears in one K-parallel launch (gemm_nt_q_multi) */
-        "gemm_i8a8_multi_m16",
+        "gemm_i8a8_multi_m16", "gemm_iq8r_multi_m16",
         /* IQ8R's decode chain: the narrow GEMM, the activation quantiser and the fused norm,
          * gated and gate producers. Of their 128-group twins the gated and gate producers are
          * in (below, beside the trellis GEMMs they feed); the other two stay out: a quantiser
@@ -6117,8 +6127,10 @@ extern "C" int rad_kernel_chain(int i) {
         "hca_attn_bf16", "hca_compress_bf16", "mla_project_bf16",
         "dsa_index_store_fp8", "dsa_token_score_fp8",
         "dsa_token_select_i32", "mla_attn_sparse_bf16", "mla_attn_sparse_i8",
+        "moe_scatter_i32", "moe_scatter_inv_i32",
         "hca_kv_norm_rope_store_bf16", "hca_q_norm_rope_bf16", "hca_irope_vha_partial_bf16",
         "vha_finish_had_quant_i8g_256", "vha_finish_gate_had_quant_i8g_256",
+        "dspark_walk_step_f32",
         "logits_gemm_bf16_cols",
 };
     for (const char* p : kChained)

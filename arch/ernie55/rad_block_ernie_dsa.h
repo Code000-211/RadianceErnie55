@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 namespace rad {
 namespace arch {
@@ -107,6 +108,8 @@ struct ErnieDsa {
     rad_weight w_sink_1 = 0, w_u_1 = 0, w_v_1 = 0;
 
     NormQuantPair qa_nq{};
+    static constexpr int64_t kMultiMaxM = 32;
+    rad_op op_qkv_multi = 0;
     rad_op op_q_rope = 0;
     rad_op op_kva_norm = 0, op_k_rope = 0, op_kv_store = 0;
     rad_op op_idx_q_rope = 0, op_idx_qq = 0;
@@ -360,6 +363,25 @@ struct ErnieDsa {
         kv_a_lat.mapped = true;
         RAD_ARCH_TRY(kv_a_lat.declare(b, nm, g, nm.f("blk.%d.attn_kv_a_lat", l), kLatent, kEmbd,
                                       RAD_SHARD_NONE, wg, { kva_src }, w.in, w.kv_lat_raw));
+        const bool multi_ok = []() {
+            const char* e = std::getenv("RADIANCE_ERNIE_MULTI_GEMM");
+            return !(e && e[0] == '0');
+        }();
+        if (multi_ok && w.in.q8_fed && w.in.q8_rot && w.in.g8 == RAD_I8_GROUP_WIDE &&
+            q_a.i8_rot && !q_a.iqr && !q_a.op_q && !q_a.viewed &&
+            kv_a_lat.i8_rot && !kv_a_lat.iqr && !kv_a_lat.op_q && !kv_a_lat.viewed &&
+            rad_op_declared(b, "gemm_nt_q_multi")) {
+            const int64_t m_hi = std::min<int64_t>(T, kMultiMaxM);
+            const rad_op o = RAD_OP_OPT(
+                b, "gemm_nt_q_multi",
+                RAD_PARAMS(RAD_RANGE("M", 1, m_hi), RAD_INT("K", kEmbd),
+                           RAD_INT("group", RAD_I8_GROUP_WIDE), RAD_STR("dtype", "i8a8h"),
+                           RAD_INT("N0", kQLora), RAD_INT("N1", kLatent),
+                           RAD_INT("src0", 0), RAD_INT("src1", 0)),
+                RAD_WEIGHTS(q_a.w, q_a.ws, kv_a_lat.w, kv_a_lat.ws));
+            if (o && rad_op_resolved(b, o))
+                op_qkv_multi = rw(b, o, { w.in.q8, w.in.s8 }, { w.q_a_raw, w.kv_lat_raw });
+        }
         Geom bg = g;
         bg.w_bf16 = true;
         kv_a_rope.mapped = true;
@@ -823,14 +845,26 @@ struct ErnieDsa {
         const rad_buf omix_b = use_alias ? w.o_mix_1 : w.o_mix;
 
         /* 1. Query path (strided q_b views serve q_nope [0,192) and q_pe [192,256) directly). */
-        q_a.step(ctx, w.in, w.q_a_raw, T);
+        const bool qkv_fused = op_qkv_multi && T <= kMultiMaxM;
+        if (qkv_fused) {
+            RAD_ISSUE_N(ctx, op_qkv_multi, T,
+                        brows(w.in.q8, T), brows(w.in.s8, T),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        RAD_W(q_a.w), RAD_W(q_a.ws),
+                        RAD_W(kv_a_lat.w), RAD_W(kv_a_lat.ws),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        brows(w.q_a_raw, T), brows(w.kv_lat_raw, T),
+                        RAD_NONE, RAD_NONE, RAD_NONE);
+        } else {
+            q_a.step(ctx, w.in, w.q_a_raw, T);
+        }
         qa_nq.step(ctx, T, w_qa_norm, w.q_a_raw, w.c_q);
         (use_alias ? q_b_1 : q_b).step(ctx, w.c_q, qb_b, T);
         RAD_ISSUE_N(ctx, use_alias ? op_q_rope_1 : op_q_rope, T, brows(qb_b, T),
                     rope_pos1(batch, T));
 
         /* 2. KV-a split + norm + RoPE directly into kv_mqa, then store into latent KV. */
-        kv_a_lat.step(ctx, w.in, w.kv_lat_raw, T);
+        if (!qkv_fused) kv_a_lat.step(ctx, w.in, w.kv_lat_raw, T);
         if (kv_a_rope.bf16 || kv_a_rope.ggml)
             RAD_ISSUE_N(ctx, kv_a_rope.op, T, brows(w.in.x, T), RAD_W(kv_a_rope.w),
                         bcol(w.kv_mqa, kLatent, kRope, T));
