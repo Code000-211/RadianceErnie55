@@ -793,6 +793,22 @@ if(TARGET spechub)
   add_dependencies(rad_suite_gbnf spechub)
 endif()
 
+if(TARGET kernel_reload_e2e_test)
+  target_compile_definitions(kernel_reload_e2e_test PRIVATE
+    RAD_E2E_SERVER="$<TARGET_FILE:radiance>" RAD_E2E_CONVERT="$<TARGET_FILE:rad-convert>"
+    RAD_E2E_SIDECAR="$<TARGET_FILE:rad-sidecar>"
+    RAD_E2E_HOME="${RAD_PLUGIN_OUT}" RAD_E2E_RECIPES="${CMAKE_SOURCE_DIR}/data/recipes")
+  foreach(_dep radiance libref qwen35_bf16)
+    if(TARGET ${_dep})
+      add_dependencies(kernel_reload_e2e_test ${_dep})
+    endif()
+  endforeach()
+  set_tests_properties(kernel_reload_e2e_test PROPERTIES LABELS "e2e" TIMEOUT 300)
+endif()
+
+# kernel_override_test's libraries: a kernel library and overrides of it (rad_add_kernel_override).
+add_subdirectory(override)
+
 # ================================================================== whole models on the CPU
 set(RAD_E2E_DEPS radiance rad-convert rad-sidecar libref libquant nemotron35_embed qwen35_bf16 lfm2_bf16 gemma4 gemma4_bf16
                  llama_fp8 qwenimage21 qwen3_embed spark25_bf16 clef laya readout_bf16 modernbert)
