@@ -1030,8 +1030,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                            m.mw.moe.eff.q8, m.mw.moe.eff.s8, m.mw.moe.edn })
             if (v) RAD_ARCH_TRY(rad_buf_concurrent(b, v));
     }
-    for (int l = 1; l + 1 < kLayers; ++l)
-        m.layers[l].moe.xp_next = &m.layers[l + 1].moe;
+    const char* xp_env = std::getenv("RADIANCE_ERNIE_XP");
+    const bool xp_on = xp_env && std::atoi(xp_env) > 0;
+    if (xp_on) {
+        for (int l = 1; l + 1 < kLayers; ++l)
+            m.layers[l].moe.xp_next = &m.layers[l + 1].moe;
+    }
     /* Every rank keeps every paged cache whole when all ranks run attention (the trunk is
      * replicated); under attn_world < world (expert-only rank 2) mark all 5 paged groups zero on
      * rank 2 and skip replicated so TierExec lays out per-rank windows cleanly. */

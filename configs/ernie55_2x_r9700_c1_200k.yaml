@@ -10,7 +10,8 @@ models:
     max-num-seqs: 1
     max-num-batched-tokens: 4096
     checkpoint-interval: 4096
-    kv-cache-dtype: i8
+    # Default to bf16 KV cache (preserves full DSpark acceptance); set i8 as opt-in for high-concurrency memory saving.
+    kv-cache-dtype: bf16
     placement: expert_tiered
     draft-expert-placement: auto
     host-pool-mib: 112640

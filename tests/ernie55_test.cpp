@@ -1324,6 +1324,19 @@ TEST(ernie55_i8_kv_uses_int8_for_dsa_latent_and_hca_raw) {
 }
 
 TEST(ernie55_xp_next_links_routed_layers_and_respects_ep_order) {
+    struct EnvGuard {
+        const char* prev = nullptr;
+        bool had = false;
+        EnvGuard() {
+            const char* p = std::getenv("RADIANCE_ERNIE_XP");
+            if (p) { had = true; prev = p; }
+            setenv("RADIANCE_ERNIE_XP", "1", 1);
+        }
+        ~EnvGuard() {
+            if (had) setenv("RADIANCE_ERNIE_XP", prev, 1);
+            else unsetenv("RADIANCE_ERNIE_XP");
+        }
+    } guard;
     MetaKV mk = ernie55_meta();
     RadBuilder b;
     ernie55_encs(b, false, true);
