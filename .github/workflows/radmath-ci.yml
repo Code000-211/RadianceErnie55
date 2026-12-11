@@ -118,14 +118,14 @@ jobs:
           EXTRA_FLAGS=()
           if [[ "${EVENT_NAME}" == "pull_request" && -n "${BASE_REF}" ]]; then
             # Always run smoke check if CI scripts themselves changed; otherwise skip cleanly when no .hip/.h changed
-            if ! git -C "${{ github.workspace }}/radiance" diff --name-only "${BASE_REF}...HEAD" | grep -qE '^(scripts/ci/|\.github/workflows/radmath-ci\.yml)'; then
+            if ! git -C "${PWD}/radiance" diff --name-only "${BASE_REF}...HEAD" | grep -qE '^(scripts/ci/|\.github/workflows/radmath-ci\.yml)'; then
               EXTRA_FLAGS+=(--skip-if-unchanged)
             fi
           fi
           bash radiance/scripts/ci/run_radmath_ci.sh \
             --stage 2 \
-            --radiance-dir "${{ github.workspace }}/radiance" \
-            --suite-dir "${{ github.workspace }}/radiance-rdna4-isa-suite" \
+            --radiance-dir "${PWD}/radiance" \
+            --suite-dir "${PWD}/radiance-rdna4-isa-suite" \
             --python /tmp/radmath-venv/bin/python \
             --base-ref "${BASE_REF}" \
             --out-dir /tmp/radmath-ci-stage2 \
