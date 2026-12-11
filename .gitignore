@@ -1,0 +1,9 @@
+/build*/
+compile_commands.json
+*.o
+*.so
+*.rad
+__pycache__/
+.cache/
+.agentcore/
+.claude/

@@ -1,0 +1,3854 @@
+/* sample_test.cpp -- the sampler component's tests.
+ *
+ * Each host reference sampler is checked against a hand-computed answer on a tiny vocabulary,
+ * since a self-checked reference agrees with its own bugs. rad-kbench holds the device samplers to
+ * these references (spec §17), so an error here propagates upward.
+ */
+#include "rad_test.h"
+
+#include "sample/accept.h"
+#include "sample/gbnf.h"
+#include "gbnf_oracle.h"
+#include "sample/grammar.h"
+#include "sample/host_ref.h"
+#include "sample/mtp_couple_evidence.h"
+#include "sample/sampler.h"
+#include "sample/vocab_view.h"
+#include "text/tokenizer.h"
+
+#include "build/rad_build.h"
+#include "plugin/registry.h"
+#include "runtime/ctx.h"
+#include "rad_sample.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <set>
+#include <string>
+#include <vector>
+
+using namespace rad;
+
+/* ------------------------------------------------------------------ helpers */
+
+static CandidateSet set_of(const std::vector<float>& logits) {
+    CandidateSet s;
+    s.from_logits(logits.data(), (int64_t)logits.size());
+    return s;
+}
+
+/* Logits whose softmax is exactly the given probability vector, so a test states probabilities
+ * directly. */
+static std::vector<float> logits_for(const std::vector<double>& p) {
+    std::vector<float> l;
+    l.reserve(p.size());
+    for (double x : p) l.push_back((float)std::log(x));
+    return l;
+}
+
+static std::vector<int32_t> ids_of(const CandidateSet& s) {
+    std::vector<int32_t> v;
+    for (const auto& c : s.c) v.push_back(c.id);
+    return v;
+}
+
+/* ================================================================== temperature */
+
+TEST(temp_divides_logits) {
+    auto s = set_of({ 1.0f, 2.0f, 3.0f });
+    host_temp(s, 2.0f);
+    CHECK_NEAR(s.c[0].logit, 0.5f, 1e-6);
+    CHECK_NEAR(s.c[1].logit, 1.0f, 1e-6);
+    CHECK_NEAR(s.c[2].logit, 1.5f, 1e-6);
+}
+
+TEST(temp_zero_collapses_to_argmax) {
+    /* Temperature 0 must leave exactly the argmax finite and pick the same token host_argmax
+     * would; otherwise a temperature-0 request would silently stop matching a greedy run. */
+    auto s = set_of({ 1.0f, 3.0f, 3.0f, 0.0f });
+    host_temp(s, 0.0f);
+    CHECK(std::isinf(s.c[0].logit) && s.c[0].logit < 0);
+    CHECK_EQ(s.c[1].logit, 3.0f);
+    CHECK(std::isinf(s.c[2].logit) && s.c[2].logit < 0);
+    CHECK(std::isinf(s.c[3].logit) && s.c[3].logit < 0);
+
+    const float raw[] = { 1.0f, 3.0f, 3.0f, 0.0f };
+    CHECK_EQ(host_argmax(raw, 4), 1);      /* the tie goes to the lowest id */
+}
+
+TEST(temp_zero_breaks_a_tie_by_id_in_any_set_order) {
+    /* Typical sampling leaves the set in surprisal order, so position is not id order. */
+    auto s = set_of({ 3.0f, 3.0f, 1.0f });
+    std::swap(s.c[0], s.c[1]);
+    s.sorted = false;
+    host_temp(s, 0.0f);
+    CHECK_EQ(s.c[0].id, 1);
+    CHECK(std::isinf(s.c[0].logit) && s.c[0].logit < 0);
+    CHECK_EQ(s.c[1].id, 0);
+    CHECK_EQ(s.c[1].logit, 3.0f);
+}
+
+/* ================================================================== softmax */
+
+TEST(softmax_normalises) {
+    auto s = set_of({ 0.0f, (float)std::log(2.0), (float)std::log(3.0) });
+    host_softmax(s, false);
+    CHECK_NEAR(s.c[0].p, 1.0 / 6.0, 1e-6);
+    CHECK_NEAR(s.c[1].p, 2.0 / 6.0, 1e-6);
+    CHECK_NEAR(s.c[2].p, 3.0 / 6.0, 1e-6);
+}
+
+/* ================================================================== top-k */
+
+TEST(top_k_keeps_k_highest) {
+    auto s = set_of({ 5.0f, 1.0f, 4.0f, 2.0f, 3.0f });
+    host_top_k(s, 2);
+    REQUIRE_EQ(s.c.size(), (size_t)2);
+    CHECK_EQ(s.c[0].id, 0);
+    CHECK_EQ(s.c[1].id, 2);
+}
+
+TEST(top_k_zero_is_off) {
+    auto s = set_of({ 5.0f, 1.0f, 4.0f });
+    host_top_k(s, 0);
+    CHECK_EQ(s.c.size(), (size_t)3);
+}
+
+TEST(top_k_ties_break_on_lowest_id) {
+    /* Three equal logits and k=2: the answer must depend on the ids, not on how the sort landed,
+     * or the device kernel cannot reproduce it. */
+    auto s = set_of({ 2.0f, 2.0f, 2.0f, 1.0f });
+    host_top_k(s, 2);
+    REQUIRE_EQ(s.c.size(), (size_t)2);
+    CHECK_EQ(s.c[0].id, 0);
+    CHECK_EQ(s.c[1].id, 1);
+}
+
+/* ================================================================== top-p */
+
+TEST(top_p_cuts_at_the_nucleus) {
+    /* probs 0.5 0.3 0.15 0.05: cumulative 0.5, 0.8, 0.95, 1.0. The thresholds sit clear of those
+     * cumulants; at exactly p = 0.8 the answer depends on float addition (see
+     * top_p_boundary_is_the_float_sum). */
+    auto l = logits_for({ 0.5, 0.3, 0.15, 0.05 });
+
+    { auto s = set_of(l); host_top_p(s, 0.4f,  1); CHECK_EQ(s.c.size(), (size_t)1); }
+    { auto s = set_of(l); host_top_p(s, 0.7f,  1); CHECK_EQ(s.c.size(), (size_t)2); }
+    { auto s = set_of(l); host_top_p(s, 0.85f, 1); CHECK_EQ(s.c.size(), (size_t)3); }
+    { auto s = set_of(l); host_top_p(s, 0.99f, 1); CHECK_EQ(s.c.size(), (size_t)4); }
+    /* p >= 1 is off entirely. */
+    { auto s = set_of(l); host_top_p(s, 1.0f,  1); CHECK_EQ(s.c.size(), (size_t)4); }
+}
+
+TEST(top_p_boundary_is_the_float_sum) {
+    /* The cut is where the running float sum reaches p, not the exact sum. With probs
+     * 0.5 0.3 0.15 0.05 the sum after two terms is just under 0.8, so p = 0.8 keeps three.
+     * The device kernel accumulates the same way (as does llama.cpp); a reference that rounded
+     * here would flag every near-boundary request as a kernel mismatch. */
+    auto l = logits_for({ 0.5, 0.3, 0.15, 0.05 });
+    auto s = set_of(l);
+    host_softmax(s, true);
+    CHECK(s.c[0].p + s.c[1].p < 0.8f);
+
+    auto t = set_of(l);
+    host_top_p(t, 0.8f, 1);
+    CHECK_EQ(t.c.size(), (size_t)3);
+
+    /* Where the sum is exact (dyadic probabilities) the boundary follows arithmetic: cumulative
+     * 0.5 then 0.75, and p = 0.75 keeps exactly two. */
+    auto d = set_of(logits_for({ 0.5, 0.25, 0.125, 0.125 }));
+    host_softmax(d, true);
+    CHECK_NEAR(d.c[0].p + d.c[1].p, 0.75, 1e-6);
+}
+
+TEST(top_p_single_dominant_token) {
+    auto s = set_of(logits_for({ 0.99, 0.005, 0.005 }));
+    host_top_p(s, 0.9f, 1);
+    REQUIRE_EQ(s.c.size(), (size_t)1);
+    CHECK_EQ(s.c[0].id, 0);
+}
+
+TEST(top_p_flat_distribution_and_ties) {
+    /* Four identical probabilities. The cut lands exactly between the second and the third, so
+     * the answer is the two lowest ids, the only answer a device kernel can also produce. */
+    auto s = set_of({ 1.0f, 1.0f, 1.0f, 1.0f });
+    host_top_p(s, 0.5f, 1);
+    REQUIRE_EQ(s.c.size(), (size_t)2);
+    CHECK_EQ(s.c[0].id, 0);
+    CHECK_EQ(s.c[1].id, 1);
+}
+
+TEST(top_p_min_keep_holds_the_floor) {
+    auto s = set_of(logits_for({ 0.99, 0.005, 0.005 }));
+    host_top_p(s, 0.5f, 3);
+    CHECK_EQ(s.c.size(), (size_t)3);
+}
+
+/* ================================================================== min-p */
+
+TEST(min_p_is_a_floor_relative_to_the_mode) {
+    auto l = logits_for({ 0.5, 0.3, 0.15, 0.05 });
+
+    /* min_p 0.4 -> threshold 0.2: keeps 0.5 and 0.3. */
+    { auto s = set_of(l); host_min_p(s, 0.4f, 1); CHECK_EQ(s.c.size(), (size_t)2); }
+    /* min_p 0.2 -> threshold 0.1: keeps 0.5, 0.3, 0.15. */
+    { auto s = set_of(l); host_min_p(s, 0.2f, 1); CHECK_EQ(s.c.size(), (size_t)3); }
+    /* min_p 0 is off. */
+    { auto s = set_of(l); host_min_p(s, 0.0f, 1); CHECK_EQ(s.c.size(), (size_t)4); }
+}
+
+TEST(min_p_single_dominant_token) {
+    /* The mode always survives, even when the floor would exclude everything. */
+    auto s = set_of(logits_for({ 0.99, 0.005, 0.005 }));
+    host_min_p(s, 0.5f, 1);
+    REQUIRE_EQ(s.c.size(), (size_t)1);
+    CHECK_EQ(s.c[0].id, 0);
+}
+
+TEST(min_p_flat_distribution_keeps_everything) {
+    auto s = set_of({ 1.0f, 1.0f, 1.0f, 1.0f });
+    host_min_p(s, 0.5f, 1);
+    CHECK_EQ(s.c.size(), (size_t)4);
+}
+
+/* ================================================================== typical */
+
+TEST(typical_on_a_uniform_distribution) {
+    /* Every candidate's surprisal equals the entropy, so all four sit at distance zero, the
+     * smallest. The cut keeps that whole tie whatever p asks, as sample_typical does, instead of
+     * choosing among equal candidates by id. */
+    auto s = set_of({ 1.0f, 1.0f, 1.0f, 1.0f });
+    host_typical(s, 0.5f, 1);
+    CHECK_EQ(s.c.size(), (size_t)4);
+}
+
+TEST(typical_keeps_every_candidate_tied_at_its_cut) {
+    /* probs 0.4 0.2 0.2 0.2. H = 1.3322 nats; surprisals 0.916 and 1.609, so the distances are
+     * 0.416 and 0.277 three times. p = 0.3 is reached inside the tie: the three 0.2s stay (mass
+     * 0.6) and the 0.4 goes. A prefix cut, upstream's, would keep two of the three by id. */
+    auto s = set_of(logits_for({ 0.4, 0.2, 0.2, 0.2 }));
+    host_typical(s, 0.3f, 1);
+    CHECK(ids_of(s) == (std::vector<int32_t>{ 1, 2, 3 }));
+}
+
+TEST(typical_min_keep_holds_the_floor) {
+    /* probs 0.6 0.2 0.15 0.05 at p = 0.1 keep only the most typical candidate (see below);
+     * min_keep 3 adds the next two by distance, 0 and 2, and the set comes back in logit order. */
+    auto s = set_of(logits_for({ 0.6, 0.2, 0.15, 0.05 }));
+    host_typical(s, 0.1f, 3);
+    CHECK(ids_of(s) == (std::vector<int32_t>{ 0, 1, 2 }));
+}
+
+/* top_p, typical_p and xtc_threshold at 0 turn the stage off, as the chain's ops read them; the
+ * host reference must not read 0 as llama.cpp does (keep one candidate, or keep only the least
+ * probable). */
+TEST(a_zero_top_p_typical_p_or_xtc_threshold_is_off) {
+    const auto l = logits_for({ 0.5, 0.3, 0.15, 0.05 });
+    { auto s = set_of(l); host_top_p(s, 0.0f, 1);   CHECK_EQ(s.c.size(), (size_t)4); }
+    { auto s = set_of(l); host_typical(s, 0.0f, 1); CHECK_EQ(s.c.size(), (size_t)4); }
+    { auto s = set_of(l); host_xtc(s, 1.0f, 0.0f, 1, 7, 0); CHECK_EQ(s.c.size(), (size_t)4); }
+    /* Above 0.5 at most one candidate can reach the threshold, so XTC has nothing to drop. */
+    { auto s = set_of(l); host_xtc(s, 1.0f, 0.6f, 1, 7, 0); CHECK_EQ(s.c.size(), (size_t)4); }
+}
+
+TEST(typical_prefers_the_expected_surprisal) {
+    /* probs 0.6 0.2 0.15 0.05. Entropy H = 1.1055 nats; surprisals are 0.511, 1.609, 1.897,
+     * 2.996, so the distances to H are 0.595, 0.504, 0.792, 1.890: the second candidate is the
+     * most typical, not the first. This is what separates typical sampling from top-p. */
+    auto s = set_of(logits_for({ 0.6, 0.2, 0.15, 0.05 }));
+    host_typical(s, 0.1f, 1);
+    REQUIRE_EQ(s.c.size(), (size_t)1);
+    CHECK_EQ(s.c[0].id, 1);
+}
+
+/* ================================================================== penalties */
+
+TEST(penalties_over_a_history_window) {
+    /* rep 2.0, freq 0.5, pres 0.25 over history {0,0,1}, last_n = 3.
+     *   token 0: count 2, logit  1.0 > 0 -> /2 = 0.5, then -(2*0.5 + 0.25) = -0.75
+     *   token 1: count 1, logit -1.0 <=0 -> *2 = -2.0, then -(1*0.5 + 0.25) = -2.75
+     *   token 2: absent, untouched. */
+    const int32_t hist[] = { 0, 0, 1 };
+    auto s = set_of({ 1.0f, -1.0f, 0.0f });
+    host_penalties(s, hist, 3, 3, 2.0f, 0.5f, 0.25f);
+    CHECK_NEAR(s.c[0].logit, -0.75f, 1e-6);
+    CHECK_NEAR(s.c[1].logit, -2.75f, 1e-6);
+    CHECK_NEAR(s.c[2].logit,  0.0f,  1e-6);
+}
+
+TEST(penalties_respect_the_window_length) {
+    /* The same history with last_n = 2 counts only {0,1}, so token 0's count drops from 2 to 1. */
+    const int32_t hist[] = { 0, 0, 1 };
+    auto s = set_of({ 1.0f, -1.0f, 0.0f });
+    host_penalties(s, hist, 3, 2, 2.0f, 0.5f, 0.25f);
+    CHECK_NEAR(s.c[0].logit, -0.25f, 1e-6);
+}
+
+/* A window of -1 counts the whole history; a positive one only its tail. Token 3 appears only at
+ * the start of a 100-token history. */
+TEST(penalties_window_of_minus_one_counts_the_whole_history) {
+    std::vector<int32_t> hist(100, 0);
+    hist[0] = 3;
+    { auto s = set_of({ 1.0f, 1.0f, 1.0f, 2.0f });
+      host_penalties(s, hist.data(), 100, -1, 2.0f, 0.0f, 0.0f);
+      CHECK_EQ(s.c[3].logit, 1.0f); }
+    { auto s = set_of({ 1.0f, 1.0f, 1.0f, 2.0f });
+      host_penalties(s, hist.data(), 100, 50, 2.0f, 0.0f, 0.0f);
+      CHECK_EQ(s.c[3].logit, 2.0f); }
+}
+
+TEST(penalties_identity_is_a_no_op) {
+    const int32_t hist[] = { 0, 0, 1 };
+    auto s = set_of({ 1.0f, -1.0f, 0.0f });
+    host_penalties(s, hist, 3, 3, 1.0f, 0.0f, 0.0f);
+    CHECK_EQ(s.c[0].logit, 1.0f);
+    CHECK_EQ(s.c[1].logit, -1.0f);
+}
+
+/* ================================================================== DRY */
+
+TEST(dry_penalises_the_token_that_extends_a_repeat) {
+    /* Upstream's own worked example, tokens a=0 b=1 c=2 y=3:
+     *     last tokens:  a b c c b c y a b c
+     *     repeat counts 0 0 3 1 0 2 0 0 0 0
+     * With allowed_length 2, only counts >= 2 matter, and each names the token that would extend
+     * that repeat: c (reaching 3) and y (reaching 2). At base 2 and multiplier 1 the penalties
+     * are 2^(3-2) = 2 and 2^(2-2) = 1. */
+    const int32_t hist[] = { 0, 1, 2, 2, 1, 2, 3, 0, 1, 2 };
+
+    DryParams dp;
+    dp.multiplier     = 1.0f;
+    dp.base           = 2.0f;
+    dp.allowed_length = 2;
+    dp.penalty_last_n = -1;
+
+    DryBreakers none;
+    auto s = set_of({ 0.0f, 0.0f, 0.0f, 0.0f });
+    host_dry(s, hist, 10, 10, dp, none);
+
+    CHECK_NEAR(s.c[0].logit,  0.0f, 1e-6);   /* a: never extends a repeat */
+    CHECK_NEAR(s.c[1].logit,  0.0f, 1e-6);   /* b: its repeat is only 1 long */
+    CHECK_NEAR(s.c[2].logit, -2.0f, 1e-6);   /* c */
+    CHECK_NEAR(s.c[3].logit, -1.0f, 1e-6);   /* y */
+}
+
+TEST(dry_runs_in_the_chain_without_breakers) {
+    /* The history of the worked example above: c (id 2) extends a repeat of 3 and is penalised
+     * by 2, which takes it below b. The device chain runs DRY with no breakers too. */
+    const int32_t hist[] = { 0, 1, 2, 2, 1, 2, 3, 0, 1, 2 };
+    const float logits[] = { 0.0f, 1.0f, 2.5f, -5.0f };
+    SamplingParams sp;
+    sp.top_k              = 1;
+    sp.dry_multiplier     = 1.0f;
+    sp.dry_base           = 2.0f;
+    sp.dry_allowed_length = 2;
+    sp.dry_penalty_last_n = -1;
+    HostRefInput in;
+    in.history   = hist;
+    in.n_history = 10;
+    CHECK_EQ(host_sample(logits, 4, sp, in), 1);
+}
+
+TEST(dry_off_when_multiplier_is_zero) {
+    const int32_t hist[] = { 0, 1, 2, 2, 1, 2, 3, 0, 1, 2 };
+    DryParams dp;
+    dp.multiplier = 0.0f;
+    DryBreakers none;
+    auto s = set_of({ 0.0f, 0.0f, 0.0f, 0.0f });
+    host_dry(s, hist, 10, 10, dp, none);
+    CHECK_EQ(s.c[2].logit, 0.0f);
+}
+
+/* ================================================================== XTC */
+
+TEST(xtc_drops_the_obvious_continuations) {
+    /* probs 0.5 0.3 0.15 0.05, threshold 0.1: the first three are above it, so all above the
+     * threshold except the least probable of them are removed. Probability 1 takes the coin out
+     * of the test. */
+    auto s = set_of(logits_for({ 0.5, 0.3, 0.15, 0.05 }));
+    host_xtc(s, 1.0f, 0.1f, 1, /*seed*/ 7, /*pos*/ 0);
+    REQUIRE_EQ(s.c.size(), (size_t)2);
+    CHECK_EQ(s.c[0].id, 2);
+    CHECK_EQ(s.c[1].id, 3);
+}
+
+/* DRY with a sequence breaker, by hand. Vocabulary b \n c d y, breaker "\n", multiplier 1, base
+ * 2, allowed length 2.
+ *
+ * History "b \n c d y b \n c d": the suffix "b \n c d" occurred before, followed by y, so y would
+ * extend a repeat of 4: penalty 2^(4-2) = 4. The breaker 2 tokens from the end caps the countable
+ * repeat at 2: penalty 2^0 = 1.
+ *
+ * History "c d \n c d": "c d" was followed by "\n", a whole breaker, which is never penalised. */
+TEST(dry_breakers_cap_the_repeat_and_exempt_themselves_in_the_reference) {
+    SimpleVocab v({ "b", "\n", "c", "d", "y" });
+    DryBreakers brk, none;
+    CHECK_OK(dry_prepare_breakers(v, { "\n" }, &brk));
+    CHECK(brk.is_single(1));
+    DryParams dp;
+    dp.multiplier = 1.0f;
+    dp.base = 2.0f;
+    dp.allowed_length = 2;
+
+    const int32_t h1[] = { 0, 1, 2, 3, 4, 0, 1, 2, 3 };
+    { auto s = set_of({ 0, 0, 0, 0, 0 }); host_dry(s, h1, 9, 9, dp, none);
+      CHECK(s.c[4].logit == -4.0f && s.c[0].logit == 0.0f && s.c[1].logit == 0.0f); }
+    { auto s = set_of({ 0, 0, 0, 0, 0 }); host_dry(s, h1, 9, 9, dp, brk);
+      CHECK_EQ(s.c[4].logit, -1.0f); }
+    CHECK_EQ(dry_rep_limit(brk, h1, 9), 2);
+
+    const int32_t h2[] = { 2, 3, 1, 2, 3 };
+    { auto s = set_of({ 0, 0, 0, 0, 0 }); host_dry(s, h2, 5, 5, dp, none);
+      CHECK_EQ(s.c[1].logit, -1.0f); }
+    { auto s = set_of({ 0, 0, 0, 0, 0 }); host_dry(s, h2, 5, 5, dp, brk);
+      CHECK_EQ(s.c[1].logit, 0.0f); }
+}
+
+/* The penalty's exponent is clamped so pow() stays finite: a 300-token run at base 3 would be
+ * 3^297, and the clamp is floor(log(FLT_MAX) / ln 3) = 80. An infinite penalty would make the
+ * recovered logprob of such a token NaN. */
+TEST(dry_penalty_exponent_is_clamped_below_overflow) {
+    std::vector<int32_t> hist(300, 0);
+    DryParams dp;
+    dp.multiplier = 1.0f;
+    dp.base = 3.0f;
+    dp.allowed_length = 2;
+    auto s = set_of({ 0.0f, 0.0f });
+    host_dry(s, hist.data(), 300, 300, dp, DryBreakers{});
+    CHECK(std::isfinite(s.c[0].logit));
+    CHECK_EQ(s.c[0].logit, -std::pow(3.0f, 80.0f));
+    CHECK_EQ(s.c[1].logit, 0.0f);
+}
+
+TEST(xtc_zero_probability_never_fires) {
+    auto s = set_of(logits_for({ 0.5, 0.3, 0.15, 0.05 }));
+    host_xtc(s, 0.0f, 0.1f, 1, 7, 0);
+    CHECK_EQ(s.c.size(), (size_t)4);
+}
+
+/* ================================================================== the mask */
+
+TEST(mask_takes_forbidden_logits_to_negative_infinity) {
+    uint32_t bits = 0;
+    bits |= 1u << 1;
+    bits |= 1u << 3;
+    auto s = set_of({ 1.0f, 2.0f, 3.0f, 4.0f, 5.0f });
+    host_mask(s, &bits, 1);
+    CHECK(std::isinf(s.c[0].logit) && s.c[0].logit < 0);
+    CHECK_EQ(s.c[1].logit, 2.0f);
+    CHECK(std::isinf(s.c[2].logit) && s.c[2].logit < 0);
+    CHECK_EQ(s.c[3].logit, 4.0f);
+    CHECK(std::isinf(s.c[4].logit) && s.c[4].logit < 0);
+}
+
+/* ================================================================== the RNG and the pick */
+
+TEST(rng_is_a_pure_function_of_its_coordinates) {
+    for (uint64_t pos = 0; pos < 64; ++pos) {
+        const float a = rng_uniform(12345, pos, RAD_RNG_PICK);
+        const float b = rng_uniform(12345, pos, RAD_RNG_PICK);
+        CHECK_EQ(a, b);
+        CHECK(a >= 0.0f && a < 1.0f);
+    }
+    /* Different streams at the same position must give different draws, or XTC's coin and the
+     * pick would be correlated. */
+    int same = 0;
+    for (uint64_t pos = 0; pos < 64; ++pos)
+        if (rng_uniform(1, pos, RAD_RNG_PICK) == rng_uniform(1, pos, RAD_RNG_XTC)) ++same;
+    CHECK_EQ(same, 0);
+}
+
+TEST(pick_is_reproducible_from_seed_and_position) {
+    auto l = logits_for({ 0.4, 0.3, 0.2, 0.1 });
+
+    for (uint64_t pos = 0; pos < 32; ++pos) {
+        auto a = set_of(l);
+        auto b = set_of(l);
+        const int32_t ta = host_pick(a, 99, pos);
+        const int32_t tb = host_pick(b, 99, pos);
+        CHECK_EQ(ta, tb);
+        CHECK(ta >= 0 && ta < 4);
+    }
+
+    /* The set's order must not change the answer: the pick walks a total order (descending
+     * logit, ties to the lower id) so a permuted candidate set draws the same token. */
+    auto asc = set_of(l);
+    auto srt = set_of(l);
+    srt.sort_desc();
+    CHECK_EQ(host_pick(asc, 99, 5), host_pick(srt, 99, 5));
+}
+
+TEST(pick_returns_the_only_token_when_one_dominates) {
+    auto s = set_of({ 100.0f, 0.0f, 0.0f });
+    for (uint64_t pos = 0; pos < 32; ++pos) {
+        auto t = s;
+        CHECK_EQ(host_pick(t, 3, pos), 0);
+    }
+}
+
+TEST(pick_visits_both_halves_of_a_fair_coin) {
+    /* A seeded pick is deterministic, so this is a fixed answer, not a statistical claim; it
+     * catches an inverse CDF that always returns the first candidate. */
+    int n0 = 0, n1 = 0;
+    for (uint64_t pos = 0; pos < 1000; ++pos) {
+        auto s = set_of({ 0.0f, 0.0f });
+        const int32_t t = host_pick(s, 4242, pos);
+        if (t == 0) ++n0; else ++n1;
+    }
+    CHECK_EQ(n0 + n1, 1000);
+    CHECK(n0 > 400 && n0 < 600);
+}
+
+TEST(pick_refuses_a_fully_masked_distribution) {
+    auto s = set_of({ 1.0f, 2.0f });
+    uint32_t none = 0;
+    host_mask(s, &none, 1);
+    CHECK_EQ(host_pick(s, 1, 0), -1);
+}
+
+/* ================================================================== the whole chain */
+
+TEST(greedy_chain_masks_before_it_picks) {
+    /* Temperature 0 collapses every other logit to -inf, so a mask applied after it would leave
+     * nothing. The greedy path masks first and takes the argmax of what survives. */
+    SamplingParams sp;
+    sp.temp = 0.0f;
+    CHECK(sp.greedy());
+
+    uint32_t bits = (1u << 1) | (1u << 2);
+    const float logits[] = { 10.0f, 3.0f, 5.0f, 9.0f };
+
+    HostRefInput in;
+    in.bitmask = &bits;
+    in.n_words = 1;
+
+    CHECK_EQ(host_sample(logits, 4, sp, in), 2);
+}
+
+TEST(chain_with_top_k_one_is_greedy) {
+    SamplingParams sp;
+    sp.top_k = 1;
+    CHECK(sp.greedy());
+    const float logits[] = { 1.0f, 7.0f, 2.0f };
+    HostRefInput in;
+    CHECK_EQ(host_sample(logits, 3, sp, in), 1);
+}
+
+TEST(chain_order_temperature_before_the_cuts_is_observable) {
+    /* Radiance applies temperature before top-p; llama.cpp after. With logits 3/2/1 and a high
+     * temperature the nucleus of 0.5 keeps more candidates. If the orders ever agree on these
+     * numbers, the deviation documented in host_ref.h is gone and rad-kbench compares the wrong
+     * thing. */
+    auto l = std::vector<float>{ 3.0f, 2.0f, 1.0f };
+
+    auto a = set_of(l);
+    host_temp(a, 5.0f);
+    host_top_p(a, 0.5f, 1);
+
+    auto b = set_of(l);
+    host_top_p(b, 0.5f, 1);
+    host_temp(b, 5.0f);
+
+    CHECK(a.c.size() != b.c.size());
+}
+
+TEST(temp_last_draws_only_from_the_untempered_nucleus) {
+    /* The same numbers through the whole chain. Temperature last is llama.cpp's order, requested
+     * with `samplers`: the nucleus is cut on the untempered distribution, so a hot temperature
+     * flattens only what survived and never revives a removed token. Temperature first cuts on
+     * the flattened distribution and keeps more. */
+    const float logits[3] = { 3.0f, 2.0f, 1.0f };
+    auto b = set_of({ 3.0f, 2.0f, 1.0f });
+    host_top_p(b, 0.5f, 1);
+    std::set<int32_t> nucleus;
+    for (const auto& e : b.c) nucleus.insert(e.id);
+
+    SamplingParams sp;
+    sp.temp = 5.0f;
+    sp.top_p = 0.5f;
+    std::set<int32_t> first, last;
+    for (uint64_t seed = 0; seed < 256; ++seed) {
+        sp.seed = seed;
+        HostRefInput in;
+        sp.temp_last = false;
+        first.insert(host_sample(logits, 3, sp, in));
+        sp.temp_last = true;
+        last.insert(host_sample(logits, 3, sp, in));
+    }
+    for (int32_t t : last) CHECK(nucleus.count(t) == 1);
+    CHECK(first.size() > last.size());
+}
+
+/* ================================================================== GBNF */
+
+namespace {
+
+/* a b c ab d and an end-of-generation token: small enough that the admissible set at every
+ * position can be worked out by hand. */
+SimpleVocab tiny_vocab() {
+    SimpleVocab v;
+    v.add("a");        /* 0 */
+    v.add("b");        /* 1 */
+    v.add("c");        /* 2 */
+    v.add("ab");       /* 3 */
+    v.add("d");        /* 4 */
+    v.add("", true);   /* 5: end of generation, no text */
+    return v;
+}
+
+/* The ids of `mask`'s set bits below n_tok, except `skip`. */
+std::vector<int32_t> set_ids(const std::vector<uint32_t>& mask, int64_t n_tok, int32_t skip = -1) {
+    std::vector<int32_t> ids;
+    for (int32_t i = 0; i < (int32_t)n_tok; ++i)
+        if (i != skip && (mask[(size_t)(i >> 5)] & (1u << ((uint32_t)i & 31u)))) ids.push_back(i);
+    return ids;
+}
+
+std::vector<int32_t> admitted(const GbnfGrammar& g, int64_t n_tok) {
+    std::vector<uint32_t> mask((size_t)bitmask_words(n_tok), 0u);
+    if (g.fill_mask(mask.data(), (int64_t)mask.size()) < 0) return {};
+    return set_ids(mask, n_tok);
+}
+
+std::unique_ptr<GbnfGrammar> make_grammar(const std::string& src, const SimpleVocab& v,
+                                          bool lazy = false,
+                                          const std::vector<std::string>& triggers = {},
+                                          const std::vector<int32_t>& trigger_toks = {},
+                                          const char* root = "root") {
+    std::unique_ptr<GbnfGrammar> g;
+    std::string err;
+    CHECK_OK(GbnfGrammar::create(src, root, &v, lazy, triggers, trigger_toks, &g, &err));
+    return g;
+}
+
+}  /* namespace */
+
+TEST(gbnf_admits_exactly_the_right_tokens_at_each_position) {
+    SimpleVocab v = tiny_vocab();
+    auto g = make_grammar("root ::= \"ab\" | \"c\"\n", v);
+
+    /* Position 0: "a" (a prefix of ab), "ab" (the whole alternative) and "c". Not "b", not "d",
+     * and not end-of-generation, since no parse has completed. */
+    auto p0 = admitted(*g, v.n_tokens());
+    REQUIRE_EQ(p0.size(), (size_t)3);
+    CHECK_EQ(p0[0], 0);
+    CHECK_EQ(p0[1], 2);
+    CHECK_EQ(p0[2], 3);
+
+    /* After "a" only "b" continues the parse. */
+    CHECK_OK(g->accept_token(0));
+    auto p1 = admitted(*g, v.n_tokens());
+    REQUIRE_EQ(p1.size(), (size_t)1);
+    CHECK_EQ(p1[0], 1);
+
+    /* After "b" the parse is complete, so only end-of-generation is admissible; admitting text
+     * here would produce output past the grammar. */
+    CHECK_OK(g->accept_token(1));
+    CHECK(g->complete());
+    auto p2 = admitted(*g, v.n_tokens());
+    REQUIRE_EQ(p2.size(), (size_t)1);
+    CHECK_EQ(p2[0], 5);
+}
+
+TEST(gbnf_multi_character_token_is_admitted_whole) {
+    SimpleVocab v = tiny_vocab();
+    auto g = make_grammar("root ::= \"ab\" | \"c\"\n", v);
+
+    CHECK_OK(g->accept_token(3));       /* "ab" in one token */
+    CHECK(g->complete());
+    auto p = admitted(*g, v.n_tokens());
+    REQUIRE_EQ(p.size(), (size_t)1);
+    CHECK_EQ(p[0], 5);
+}
+
+TEST(gbnf_char_class_and_repetition) {
+    SimpleVocab v;
+    v.add("0"); v.add("1"); v.add("x"); v.add("01"); v.add("", true);
+    auto g = make_grammar("root ::= [01]+\n", v);
+
+    auto p0 = admitted(*g, v.n_tokens());
+    REQUIRE_EQ(p0.size(), (size_t)3);      /* "0", "1", "01" -- not "x", not eog */
+    CHECK_EQ(p0[0], 0);
+    CHECK_EQ(p0[1], 1);
+    CHECK_EQ(p0[2], 3);
+
+    CHECK_OK(g->accept_token(0));
+    /* One digit is a complete match and more digits are still admissible, so eog joins the set
+     * rather than replacing it. */
+    auto p1 = admitted(*g, v.n_tokens());
+    REQUIRE_EQ(p1.size(), (size_t)4);
+    CHECK_EQ(p1[3], 4);
+}
+
+/* The mask engine against upstream's walk, bit for bit, over every state a JSON tool call
+ * reaches: fill_mask uses a per-grammar precomputed plan, the oracle rescans every candidate at
+ * every depth for every stack. The vocabulary is shaped like byte-level BPE (long pieces, shared
+ * prefixes, pieces ending mid-character) to reach the trie's depth and the partial-UTF-8 paths.
+ * gbnf_test and rad-gbnf-check cover far more; this is the fast check that runs anywhere. */
+TEST(gbnf_mask_agrees_with_the_oracle_on_a_json_tool_call) {
+    SimpleVocab v;
+    for (int c = 0x20; c < 0x7f; ++c) v.add(std::string(1, (char)c));
+    const char* frag[] = {
+        "{\"", "\":", "\":\"", "\",\"", "\"}", "}}", "{}", "[]", "[{", "}]", "true", "false",
+        "null", "name", "value", "args", "query", "path", "city", "unit", "count", "id", "type",
+        "get_", "set_", "_weather", "_time", "0.0", "1.5", "-1", "12", "345", "6789", "  ",
+        "    ", "\\n", "\\\"", "\\u00e9", "e+", "E-", "the", " the", " a", "ing", "tion", "s\"",
+        "\"\"", ": ", ", ", "\": \"", "\", \"", "abc", "xyz",
+    };
+    for (const char* f : frag) v.add(f);
+    /* Multi-byte characters whole, then the same bytes split so a piece leaves an incomplete
+     * sequence and its neighbour resumes it, as byte-level BPE often does. */
+    const char* utf8[] = { "\xc3\xa9", "\xc3\xbc", "\xe2\x82\xac", "\xe6\x97\xa5",
+                           "\xf0\x9f\x98\x80" };
+    for (const char* u : utf8) {
+        v.add(u);
+        const std::string s(u);
+        v.add(s.substr(0, 1));                      /* leaves n_remain > 0 */
+        v.add(s.substr(1));                         /* pure continuation bytes */
+        if (s.size() > 2) v.add(s.substr(0, 2));
+    }
+    /* A prefix-heavy family: what a trie is for and a flat scan pays for. */
+    for (char a = 'a'; a <= 'p'; ++a)
+        for (char b = 'a'; b <= 'p'; ++b) {
+            v.add(std::string("\"") + a + b);
+            v.add(std::string() + a + b + "\":");
+        }
+    const int32_t eog = v.add("", true);
+
+    std::string schema =
+        "{\"type\":\"object\",\"properties\":{"
+        "\"name\":{\"type\":\"string\"},"
+        "\"arguments\":{\"type\":\"object\",\"properties\":{"
+        "  \"city\":{\"type\":\"string\"},"
+        "  \"days\":{\"type\":\"integer\"},"
+        "  \"flags\":{\"type\":\"array\",\"items\":{\"type\":\"boolean\"}},"
+        "  \"unit\":{\"type\":\"string\",\"enum\":[\"c\",\"f\"]}},"
+        "  \"required\":[\"city\"]}},"
+        "\"required\":[\"name\",\"arguments\"]}";
+    std::string gbnf, err;
+    CHECK_OK(grammar_from_json_schema(schema, "root", &gbnf, &err));
+
+    const int64_t n_words = bitmask_words(v.n_tokens());
+    std::vector<uint32_t> fast((size_t)n_words), ref((size_t)n_words);
+
+    /* Several independent paths through the grammar, each choosing among admitted tokens, so the
+     * states visited are reachable ones. */
+    int64_t masks = 0, states_deep = 0;
+    for (uint64_t seed = 1; seed <= 24; ++seed) {
+        auto g = make_grammar(gbnf, v);
+
+        uint64_t rng = seed * 0x9e3779b97f4a7c15ull;
+        for (int step = 0; step < 120; ++step) {
+            const int fs = g->fill_mask(fast.data(), n_words);
+            const int rs = gbnf_oracle_mask(*g, ref.data(), n_words);
+            CHECK_EQ(fs, rs);
+            ++masks;
+            if (fs < 0) break;
+            CHECK_EQ(std::memcmp(fast.data(), ref.data(), (size_t)n_words * 4), 0);
+
+            /* Advance on an admitted token, preferring text over end-of-generation so the path
+             * continues; take eog only when nothing else is admitted. */
+            const std::vector<int32_t> ids = set_ids(fast, v.n_tokens(), eog);
+            if (ids.empty()) break;
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            CHECK_OK(g->accept_token(ids[(size_t)(rng % ids.size())]));
+            if (step > 20) ++states_deep;
+        }
+    }
+    /* Paths that died immediately would prove nothing, so check how much was walked: a grammar
+     * dead at step one must fail here. */
+    CHECK(masks > 900);
+    CHECK(states_deep > 400);
+}
+
+namespace {
+
+int gbnf_create(const std::string& text, const VocabView& v, std::unique_ptr<GbnfGrammar>* g,
+                std::string* err) {
+    return GbnfGrammar::create(text, "root", &v, false, {}, {}, g, err);
+}
+
+int gbnf_check(const std::string& text, std::string* err = nullptr) {
+    const SimpleVocab v = tiny_vocab();
+    std::unique_ptr<GbnfGrammar> g;
+    std::string local;
+    return gbnf_create(text, v, &g, err ? err : &local);
+}
+
+}  /* namespace */
+
+TEST(gbnf_rejects_a_malformed_grammar) {
+    std::string err;
+    /* An unterminated string literal. The parser throws internally, as upstream's does, and the
+     * failure arrives as a status and a message; nothing escapes across the boundary. */
+    CHECK_EQ(gbnf_check("root ::= \"abc\n", &err), RAD_E_FORMAT);
+    CHECK(!err.empty());
+    /* A reference to an undefined rule, reported by name rather than by index. */
+    err.clear();
+    CHECK_EQ(gbnf_check("root ::= missing\n", &err), RAD_E_FORMAT);
+    CHECK(err.find("missing") != std::string::npos);
+    /* An unclosed group. */
+    CHECK(gbnf_check("root ::= (\"a\"\n") < 0);
+}
+
+TEST(gbnf_rejects_left_recursion_by_name) {
+    /* A pushdown automaton cannot run this, and refusing is better than hanging. */
+    CHECK_EQ(gbnf_check("root ::= root \"a\" | \"a\"\n"), RAD_E_UNSUPPORTED);
+}
+
+TEST(gbnf_missing_root_is_named) {
+    CHECK_EQ(gbnf_check("other ::= \"a\"\n"), RAD_E_NOTFOUND);
+}
+
+/* ================================================================== GBNF: what a grammar may cost
+ *
+ * A /v1/completions grammar is client text, compiled on the admission thread and walked on the
+ * scheduler thread. Each case is a small grammar that, unbounded, would exhaust memory, time or
+ * stack. A regression shows as a killed or hung test rather than a failed CHECK. */
+
+TEST(gbnf_refuses_a_repetition_whose_minimum_is_above_its_maximum) {
+    /* max - min would wrap to about 1.8e19 optional rules for the parser to build. */
+    std::string err;
+    CHECK_EQ(gbnf_check("root ::= \"a\"{5,3}\n", &err), RAD_E_FORMAT);
+    CHECK(err.find("minimum") != std::string::npos);
+    /* The ordinary ranges around it still compile. */
+    CHECK_OK(gbnf_check("root ::= \"a\"{3,5}\n"));
+    CHECK_OK(gbnf_check("root ::= \"a\"{3,3}\n"));
+}
+
+TEST(gbnf_refuses_a_repetition_that_expands_past_its_budget) {
+    /* 100 KB of literal repeated 1999 times is 1.6 GB of rule, under the per-repetition count
+     * limit. It is refused on its cost, before any of it is allocated. */
+    std::string err;
+    const std::string big = "root ::= \"" + std::string(100000, 'a') + "\"{1999}\n";
+    CHECK_EQ(gbnf_check(big, &err), RAD_E_FORMAT);
+    CHECK(err.find("MiB") != std::string::npos);
+    /* The same literal once is fine: the text size itself is not bounded. */
+    CHECK_OK(gbnf_check("root ::= \"" + std::string(100000, 'a') + "\"\n"));
+}
+
+TEST(gbnf_refuses_parentheses_nested_past_the_limit) {
+    /* 20,000 levels is a stack overflow in a recursive-descent parser. */
+    std::string err;
+    const std::string deep = "root ::= " + std::string(20000, '(') + "\"a\"" +
+                             std::string(20000, ')') + "\n";
+    CHECK_EQ(gbnf_check(deep, &err), RAD_E_FORMAT);
+    CHECK(err.find("nest") != std::string::npos);
+
+    /* A depth a hand-written grammar could plausibly use still compiles and still runs. */
+    SimpleVocab v = tiny_vocab();
+    const std::string ok = "root ::= " + std::string(200, '(') + "\"a\"" +
+                           std::string(200, ')') + "\n";
+    auto g = make_grammar(ok, v);
+    const auto ids = admitted(*g, v.n_tokens());
+    REQUIRE_EQ(ids.size(), (size_t)1);
+    CHECK_EQ(ids[0], 0);
+}
+
+TEST(gbnf_left_recursion_check_does_not_recurse_per_rule) {
+    /* A 100,000-rule chain has no left recursion, but a recursive check would need a stack frame
+     * per rule to find that out. */
+    SimpleVocab v = tiny_vocab();
+    std::string chain = "root ::= r0\n";
+    for (int i = 0; i < 100000; ++i)
+        chain += "r" + std::to_string(i) + " ::= r" + std::to_string(i + 1) + "\n";
+    chain += "r100000 ::= \"a\"\n";
+    auto g = make_grammar(chain, v);
+    const auto ids = admitted(*g, v.n_tokens());
+    REQUIRE_EQ(ids.size(), (size_t)1);
+    CHECK_EQ(ids[0], 0);
+
+    /* Every rule reaches the next twice, so a check that revisits cleared rules takes 2^60 steps.
+     * The closure itself de-duplicates, so the grammar is cheap to run. */
+    std::string diamond = "root ::= r0\n";
+    for (int i = 0; i < 60; ++i)
+        diamond += "r" + std::to_string(i) + " ::= r" + std::to_string(i + 1) + " | r" +
+                   std::to_string(i + 1) + "\n";
+    diamond += "r60 ::= \"a\"\n";
+    g = make_grammar(diamond, v);
+    CHECK_EQ(admitted(*g, v.n_tokens()).size(), (size_t)1);
+}
+
+TEST(gbnf_refuses_left_recursion_through_an_indirectly_nullable_rule) {
+    /* `("b"?)` can match nothing, so `root` can start with `root`, but only through a rule that
+     * is nullable because another rule is. A check that sees only empty alternatives misses this,
+     * and the closure then grows a stack of "c"s until the process dies. */
+    std::string err;
+    CHECK_EQ(gbnf_check("root ::= (\"b\"?) root \"c\" | \"a\"\n", &err), RAD_E_UNSUPPORTED);
+    CHECK(err.find("'root'") != std::string::npos);
+
+    err.clear();
+    CHECK_EQ(gbnf_check("root ::= e root \"c\" | \"a\"\ne ::= f\nf ::= \"b\" |\n", &err),
+             RAD_E_UNSUPPORTED);
+    CHECK(err.find("left recursion") != std::string::npos);
+}
+
+TEST(gbnf_a_cycle_in_tail_position_is_not_left_recursion) {
+    /* A star over something nullable is a cycle of rules that can come first, but each is the
+     * last thing in its alternative, so the stack never grows: the closure meets a stack it has
+     * seen and stops. It must compile and run. */
+    SimpleVocab v = tiny_vocab();
+    auto g = make_grammar("root ::= (\"a\"?)*\n", v);
+    for (int i = 0; i < 4; ++i) {
+        const auto ids = admitted(*g, v.n_tokens());
+        REQUIRE_EQ(ids.size(), (size_t)2);     /* "a", and the end: the star is always complete */
+        CHECK_EQ(ids[0], 0);
+        CHECK_EQ(ids[1], 5);
+        CHECK_OK(g->accept_token(0));
+    }
+}
+
+TEST(gbnf_a_closure_whose_paths_multiply_is_refused) {
+    /* No left recursion anywhere, but each level offers two continuations, so the start state
+     * alone is 2^40 distinct stacks. */
+    std::string err;
+    std::string text = "root ::= r0\n";
+    for (int i = 0; i < 40; ++i)
+        text += "r" + std::to_string(i) + " ::= r" + std::to_string(i + 1) + " \"b\" | r" +
+                std::to_string(i + 1) + " \"c\"\n";
+    text += "r40 ::= \"a\"\n";
+    CHECK_EQ(gbnf_check(text, &err), RAD_E_UNSUPPORTED);
+    CHECK(err.find("bounds") != std::string::npos);
+}
+
+TEST(gbnf_a_parse_that_doubles_per_token_fails_its_request) {
+    /* Every "a" is ambiguous between two continuations, so the stack set doubles per token. The
+     * grammar is legal but the request cannot continue past a point; it must end as a status on
+     * the request, with the grammar left dead, not by exhausting the scheduler thread's memory. */
+    SimpleVocab v = tiny_vocab();
+    auto g = make_grammar("root ::= \"a\" root \"b\" | \"a\" root \"c\" | \"d\"\n", v);
+    const int64_t n_words = bitmask_words(v.n_tokens());
+    std::vector<uint32_t> mask((size_t)n_words);
+    int failed_at = -1, status = RAD_OK;
+    for (int i = 0; i < 40 && failed_at < 0; ++i) {
+        status = g->fill_mask(mask.data(), n_words);
+        if (status >= 0) status = g->accept_token(0);
+        if (status < 0) failed_at = i;
+    }
+    CHECK(failed_at > 8);                    /* it ran for a while first */
+    CHECK_EQ(status, RAD_E_FULL);
+    CHECK(g->fill_mask(mask.data(), n_words) < 0);
+}
+
+TEST(gbnf_stacks_that_converge_are_expanded_once) {
+    /* A star over 16,000 alternatives that all match "a". After each "a" every one returns to the
+     * same continuation, which re-expands into all 16,000; expanding per returning stack would be
+     * 256 million stacks per token. It must be cheap, not refused. */
+    SimpleVocab v = tiny_vocab();
+    std::unique_ptr<GbnfGrammar> g;
+    std::string err;
+    std::string text = "root ::= t*\nt ::= \"a\"";
+    for (int i = 1; i < 16000; ++i) text += " | \"a\"";
+    text += "\n";
+    CHECK_OK(gbnf_create(text, v, &g, &err));
+    for (int i = 0; i < 3; ++i) {
+        const auto ids = admitted(*g, v.n_tokens());
+        CHECK_EQ(ids.size(), (size_t)2);     /* "a", and the end */
+        CHECK_OK(g->accept_token(0));
+    }
+}
+
+/* A schema nested thousands of levels deep is a few tens of kilobytes of request. The converter
+ * recurses once per level and its output grows with the square of the depth, exhausting the
+ * admitting thread's memory or stack, so the schema is refused on depth first. */
+TEST(json_schema_refuses_a_schema_nested_past_its_limit) {
+    auto nested = [](int depth) {
+        std::string s;
+        for (int i = 0; i < depth; ++i) s += R"({"type":"array","items":)";
+        s += R"({"type":"integer"})";
+        for (int i = 0; i < depth; ++i) s += "}";
+        return s;
+    };
+    std::string gbnf, err;
+    CHECK_EQ(grammar_from_json_schema(nested(20000), "root", &gbnf, &err), RAD_E_INVAL);
+    CHECK(err.find("levels deep") != std::string::npos);
+    err.clear();
+    CHECK_OK(grammar_from_json_schema(nested(100), "root", &gbnf, &err));
+}
+
+TEST(json_schema_conversion_is_cached_by_schema_text) {
+    /* The same schema text converts to the same grammar every time, and a schema that
+     * differs anywhere converts to its own; admission on /v1/completions sees the same
+     * schema resent per request and must not re-derive it (nor confuse two schemas). */
+    const char* schema =
+        R"({"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]})";
+    std::string a, b, c, err;
+    CHECK_OK(grammar_from_json_schema(schema, "root", &a, &err));
+    CHECK_OK(grammar_from_json_schema(schema, "root", &b, &err));
+    CHECK_EQ(a, b);
+    CHECK(!a.empty());
+    CHECK_OK(grammar_from_json_schema(
+        R"({"type":"object","properties":{"city":{"type":"string"},"days":{"type":"string"}},"required":["city"]})",
+        "root", &c, &err));
+    CHECK(c != a);
+    /* A refusal is not cached as a grammar, and does not poison the cached one. */
+    CHECK(grammar_from_json_schema("{\"not\":{\"type\":\"string\"}}", "root", &c, &err) < 0);
+    std::string d;
+    CHECK_OK(grammar_from_json_schema(schema, "root", &d, &err));
+    CHECK_EQ(d, a);
+}
+
+/* The bounded machinery against upstream's walk, over the shapes the bounds were built for: a star
+ * over something nullable, a wide converging rule (past the 64 stacks a firing pattern is
+ * memoised for and the 16 past which a set is indexed), an ambiguous rule whose stack set grows,
+ * nesting, and a char class under a repetition. Shared exploration, joint advancing and merged
+ * successors must each give upstream's set. Shapes stay small because the oracle re-expands a
+ * converging state once per stack per code point. */
+TEST(gbnf_bounded_shapes_agree_with_the_oracle) {
+    SimpleVocab v;
+    for (const char* p : { "a", "b", "c", "d", "x", "ab", "ba", "aa", "bx", "(", ")", "()",
+                           "((", "))", "a)", "(a", " ", "  ", "a ", "0", "1", "01", "10" })
+        v.add(p);
+    const int32_t eog = v.add("", true);
+
+    std::string wide = "root ::= t* \"x\"\nt ::= \"a\"";
+    for (int i = 1; i < 66; ++i)
+        wide += (i % 3 == 0) ? " | \"ab\"" : (i % 3 == 1) ? " | \"a\"" : " | [ab]";
+    wide += "\n";
+    const std::string grammars[] = {
+        "root ::= (\"a\"?)* \"x\"\n",
+        wide,
+        "root ::= \"a\" root \"b\" | \"a\" root \"c\" | \"d\"\n",
+        "root ::= \"(\" root \")\" root | \"a\" | \" \"?\n",
+        "root ::= ([01]{1,4} \" \"?)+ \"x\"\n",
+        "root ::= a b | a c\na ::= \"a\"*\nb ::= \"b\" a | \"x\"\nc ::= (\"c\" | \"a\")+\n",
+    };
+
+    const int64_t n_words = bitmask_words(v.n_tokens());
+    std::vector<uint32_t> fast((size_t)n_words), ref((size_t)n_words);
+    int64_t masks = 0;
+    for (const std::string& text : grammars) {
+        for (uint64_t seed = 1; seed <= 3; ++seed) {
+            /* `h` takes the same path through accept_str, which advances the whole stack set one
+             * code point at a time as upstream does, so matching masks hold accept_token's path
+             * to the same answer. */
+            std::unique_ptr<GbnfGrammar> g, h;
+            std::string err;
+            CHECK_OK(gbnf_create(text, v, &g, &err));
+            CHECK_OK(gbnf_create(text, v, &h, &err));
+            std::vector<uint32_t> twin((size_t)n_words);
+            uint64_t rng = seed * 0x9e3779b97f4a7c15ull;
+            for (int step = 0; step < 8; ++step) {
+                const int fs = g->fill_mask(fast.data(), n_words);
+                const int rs = gbnf_oracle_mask(*g, ref.data(), n_words);
+                CHECK_EQ(fs, rs);
+                CHECK_EQ(h->fill_mask(twin.data(), n_words), fs);
+                if (fs < 0) break;
+                ++masks;
+                CHECK_EQ(std::memcmp(fast.data(), ref.data(), (size_t)n_words * 4), 0);
+                CHECK_EQ(std::memcmp(fast.data(), twin.data(), (size_t)n_words * 4), 0);
+                const std::vector<int32_t> ids = set_ids(fast, v.n_tokens(), eog);
+                if (ids.empty()) break;
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                const int32_t pick = ids[(size_t)(rng % ids.size())];
+                if (g->accept_token(pick) < 0) break;
+                CHECK_OK(h->accept_str(v.token_piece(pick)));
+            }
+        }
+    }
+    CHECK(masks > 100);
+}
+
+/* ================================================================== the backend interface */
+
+TEST(grammar_create_builds_a_constraining_backend) {
+    SimpleVocab v = tiny_vocab();
+
+    GrammarSpec spec;
+    spec.text = "root ::= \"c\"\n";
+    std::unique_ptr<GrammarBackend> b;
+    std::string err;
+    CHECK_OK(grammar_create(spec, v, &b, &err));
+    CHECK(b->constrains());
+}
+
+TEST(json_schema_compiles_to_a_usable_grammar) {
+    std::string gbnf, err;
+    const int st = grammar_from_json_schema(
+        "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},"
+        "\"required\":[\"a\"]}", "root", &gbnf, &err);
+    CHECK_OK(st);
+    CHECK(gbnf.find("root ::=") != std::string::npos);
+
+    /* The compiled grammar must parse; a converter whose GBNF does not load would go unnoticed
+     * until a request arrived. */
+    SimpleVocab v;
+    v.add("{"); v.add("\""); v.add("a"); v.add("}"); v.add(" "); v.add("", true);
+    GbnfParser p;
+    std::string perr;
+    CHECK_OK(p.parse(gbnf.c_str(), &perr));
+}
+
+TEST(json_schema_rejects_malformed_input) {
+    std::string gbnf, err;
+    CHECK(grammar_from_json_schema("{\"type\":", "root", &gbnf, &err) < 0);
+    CHECK(!err.empty());
+}
+
+/* The refusals vendor/patches/0004 adds, and the hang 0003 closes. Upstream accepts each input and
+ * then drops the constraint, reaches the network, emits an unloadable grammar, or spins. `pattern`
+ * and `$ref` are client data on both completion endpoints, so each is a request shape. */
+TEST(json_schema_refuses_what_it_cannot_actually_enforce) {
+    std::string gbnf, err;
+    /* "not" (no case), external $ref (network), \b (invalid GBNF), stray ']' (hang), leading '*'. */
+    for (const char* bad : {
+             "{\"not\":{\"type\":\"string\"}}",
+             "{\"$ref\":\"https://example.com/s.json#/x\"}",
+             "{\"type\":\"string\",\"pattern\":\"^a\\\\bb$\"}",
+             "{\"type\":\"string\",\"pattern\":\"^a]$\"}",
+             "{\"type\":\"string\",\"pattern\":\"^*$\"}",
+         }) {
+        err.clear();
+        CHECK(grammar_from_json_schema(bad, "root", &gbnf, &err) < 0);
+        CHECK(!err.empty());
+    }
+    /* An empty pattern matches every string (vendor patch 0017); ordinary pattern compiles. */
+    err.clear();
+    CHECK_OK(grammar_from_json_schema("{\"type\":\"string\",\"pattern\":\"\"}", "root", &gbnf, &err));
+    err.clear();
+    CHECK_OK(grammar_from_json_schema(
+        "{\"type\":\"string\",\"pattern\":\"^[a-z]+$\"}", "root", &gbnf, &err));
+    CHECK(gbnf.find("root ::=") != std::string::npos);
+}
+
+/* ================================================================== speculative acceptance */
+
+TEST(greedy_acceptance_stops_at_the_first_disagreement) {
+    /* draft   5 7 9
+     * The first two agree and the third does not, so two are accepted and the emitted run is the
+     * two accepted tokens plus the target's own answer at the rejected position. */
+    const int32_t draft[]  = { 5, 7, 9 };
+    const int32_t target[] = { 5, 7, 3, 11 };
+    int32_t out[4] = { -1, -1, -1, -1 };
+    int32_t n = -1;
+
+    CHECK_OK(accept_greedy(draft, 3, target, out, &n));
+    CHECK_EQ(n, 2);
+    CHECK_EQ(out[0], 5);
+    CHECK_EQ(out[1], 7);
+    CHECK_EQ(out[2], 3);
+}
+
+TEST(greedy_acceptance_takes_the_bonus_when_everything_agrees) {
+    const int32_t draft[]  = { 5, 7 };
+    const int32_t target[] = { 5, 7, 11 };
+    int32_t out[3] = { -1, -1, -1 };
+    int32_t n = -1;
+
+    CHECK_OK(accept_greedy(draft, 2, target, out, &n));
+    CHECK_EQ(n, 2);
+    CHECK_EQ(out[2], 11);      /* the free extra token speculation buys */
+}
+
+TEST(greedy_acceptance_with_no_draft_is_an_ordinary_step) {
+    const int32_t target[] = { 42 };
+    int32_t out[1] = { -1 };
+    int32_t n = -1;
+    CHECK_OK(accept_greedy(nullptr, 0, target, out, &n));
+    CHECK_EQ(n, 0);
+    CHECK_EQ(out[0], 42);
+}
+
+/* ================================================================== the sampler's front door
+ *
+ * Admission and per-request state, all host work on the scheduler thread: check_request fails a bad
+ * request at admission, and begin_request/end_request bound a grammar's life to its request.
+ * These tests call the class without a builder or a card. An undeclared Sampler resolves no
+ * kernels, so only check_request's parameter-range half (which runs first) is reachable.
+ */
+namespace {
+
+/* Everything a request needs and nothing a kernel does. */
+SamplingParams plain_params() {
+    SamplingParams sp;
+    sp.temp = 0.8f;
+    sp.top_k = 40;
+    return sp;
+}
+
+void check_admit_inval(Sampler& s, const SamplingParams& sp, const char* field = nullptr) {
+    std::string why;
+    CHECK_EQ(s.check_request(sp, &why), RAD_E_INVAL);
+    if (field) CHECK(why.find(field) != std::string::npos);
+}
+
+}  /* namespace */
+
+TEST(admission_refuses_a_sampling_parameter_outside_its_range) {
+    Sampler s;
+    SamplingParams sp = plain_params(); sp.top_k = -1;       check_admit_inval(s, sp, "top_k");
+    sp = plain_params(); sp.top_p = 1.5f;                    check_admit_inval(s, sp, "top_p");
+    sp = plain_params(); sp.top_p = -0.1f;                   check_admit_inval(s, sp);
+    sp = plain_params(); sp.min_p = 2.0f;                    check_admit_inval(s, sp, "min_p");
+    sp = plain_params(); sp.typical_p = -1.0f;               check_admit_inval(s, sp, "typical_p");
+    sp = plain_params(); sp.temp = -0.5f;                    check_admit_inval(s, sp, "temperature");
+    sp = plain_params(); sp.thinking_min_tokens = -1;        check_admit_inval(s, sp, "thinking_min_tokens");
+    sp = plain_params(); sp.thinking_budget = -2;            check_admit_inval(s, sp, "thinking_budget");
+    sp = plain_params(); sp.thinking_min_tokens = 2;
+    sp.thinking_budget = 1;                                  check_admit_inval(s, sp, "thinking_min_tokens");
+}
+
+/* The candidate width bounds every stage after top-k, so a request asking for more candidates
+ * than the buffers hold is refused by name at admission, not silently narrowed: a top_k that
+ * quietly became something else changes the output with nothing to say so. */
+TEST(admission_refuses_a_top_k_wider_than_the_candidate_buffers) {
+    Sampler s;
+    std::string why;
+    SamplingParams sp = plain_params();
+    sp.top_k = 1 << 20;
+    CHECK_EQ(s.check_request(sp, &why), RAD_E_INVAL);
+    CHECK(why.find("candidate width of 1024") != std::string::npos);
+    CHECK(why.find("1048576") != std::string::npos);
+    sp.top_k = (int)kSampleCandidates;
+    why.clear();
+    CHECK(s.check_request(sp, &why) != RAD_E_INVAL);
+}
+
+/* Values the chain cannot honour as a client means them are refused rather than reinterpreted:
+ * top_p and typical_p 0 (off in the chain, one candidate in llama.cpp), a repetition penalty of 0
+ * (a division by zero), a DRY allowed length below 1 (read as 2), and NaN anywhere, which an
+ * "outside the range" comparison lets through. */
+TEST(admission_refuses_values_the_chain_would_reinterpret) {
+    Sampler s;
+    SamplingParams sp = plain_params(); sp.top_p = 0.0f;       check_admit_inval(s, sp, "top_p");
+    sp = plain_params(); sp.typical_p = 0.0f;                  check_admit_inval(s, sp, "typical_p");
+    sp = plain_params(); sp.top_p = NAN;                       check_admit_inval(s, sp, "top_p");
+    sp = plain_params(); sp.temp = NAN;                        check_admit_inval(s, sp, "temperature");
+    sp = plain_params(); sp.min_p = NAN;                       check_admit_inval(s, sp, "min_p");
+    sp = plain_params(); sp.xtc_threshold = 1.5f;              check_admit_inval(s, sp, "xtc_threshold");
+    sp = plain_params(); sp.xtc_probability = -0.5f;           check_admit_inval(s, sp, "xtc_probability");
+    sp = plain_params(); sp.rep_penalty = 0.0f;                check_admit_inval(s, sp, "rep_penalty");
+    sp = plain_params(); sp.dry_multiplier = 0.8f; sp.dry_allowed_length = 0;
+    check_admit_inval(s, sp, "dry_allowed_length");
+
+    /* A stage that is off never reads its value, so the value is no reason to refuse. (This
+     * undeclared sampler still refuses, for having no kernels.) */
+    std::string why;
+    sp = plain_params(); sp.dry_multiplier = 0.0f; sp.dry_allowed_length = 0;
+    CHECK(s.check_request(sp, &why) != RAD_E_INVAL);
+    sp = plain_params(); sp.penalty_last_n = 0; sp.rep_penalty = 0.0f;
+    why.clear();
+    CHECK(s.check_request(sp, &why) != RAD_E_INVAL);
+}
+
+/* An unresolved sampler kernel is a named refusal, not a silent skip, for the same reason: a
+ * request whose min_p stopped being applied has different output. An undeclared Sampler has
+ * resolved nothing, so every request needing a stage is refused and the message names it. */
+TEST(admission_names_the_sampler_that_has_no_kernel) {
+    Sampler s;
+    std::string why;
+
+    SamplingParams sp = plain_params();
+    sp.top_p = 0.9f;
+    CHECK_EQ(s.check_request(sp, &why), RAD_E_NOKERNEL);
+    CHECK(why.find("sample_") != std::string::npos);
+
+    sp = plain_params();
+    sp.temp = 0.0f;                       /* greedy: the argmax, not the chain */
+    CHECK_EQ(s.check_request(sp, &why), RAD_E_NOKERNEL);
+    CHECK(why.find("sample_argmax") != std::string::npos);
+}
+
+/* A grammar needs the vocabulary it walks, which is attached after the tokeniser loads. Asked
+ * for one before that, the answer is a named state error, not a null dereference on the step
+ * path. */
+TEST(a_grammar_before_the_vocabulary_is_a_named_refusal) {
+    Sampler s;
+    std::string err;
+    SamplingParams sp = plain_params();
+    sp.grammar = "root ::= \"a\"";
+    /* Admission reaches the vocabulary check only once every stage has a kernel, which an
+     * undeclared sampler lacks, so the refusal here is begin_request's, the call that would
+     * dereference it. */
+    CHECK_EQ(s.begin_request(1, sp, &err), RAD_E_STATE);
+    CHECK(!err.empty());
+    CHECK(!s.has_request(1));
+}
+
+TEST(dry_sequence_breakers_need_a_vocabulary_to_resolve_against) {
+    Sampler s;
+    std::string err;
+    SamplingParams sp = plain_params();
+    sp.dry_multiplier = 0.8f;
+    sp.dry_seq_breakers = { "\n" };
+    CHECK_EQ(s.begin_request(2, sp, &err), RAD_E_STATE);
+    CHECK(!s.has_request(2));
+}
+
+/* Request state lives as long as the request. begin_request is not idempotent: calling it twice
+ * rebuilds the automaton and discards everything accepted, unconstraining the generation from its
+ * second token. So has_request, which the step loop asks first, must be right both ways. */
+TEST(request_state_begins_and_ends_with_the_request) {
+    Sampler s;
+    SimpleVocab v = tiny_vocab();
+    s.attach_vocab(&v);
+    std::string err;
+
+    CHECK(!s.has_request(7));
+    CHECK_OK(s.begin_request(7, plain_params(), &err));
+    CHECK(s.has_request(7));
+    /* A second request is its own state and does not disturb the first. */
+    CHECK_OK(s.begin_request(8, plain_params(), &err));
+    CHECK(s.has_request(7));
+    CHECK(s.has_request(8));
+
+    s.end_request(7);
+    CHECK(!s.has_request(7));
+    CHECK(s.has_request(8));
+    /* Ending a request that is not there is not an error: the step loop reaches a request on
+     * every step it is scheduled in, and cancellation can get there first. */
+    s.end_request(7);
+    s.end_request(999);
+    CHECK(s.has_request(8));
+}
+
+/* A request with no grammar has nothing to advance; accept_token must succeed rather than fail,
+ * since it runs on every emitted token of every request. */
+TEST(accepting_a_token_against_no_grammar_is_not_an_error) {
+    Sampler s;
+    SimpleVocab v = tiny_vocab();
+    s.attach_vocab(&v);
+    std::string err;
+    CHECK_OK(s.begin_request(3, plain_params(), &err));
+    CHECK_OK(s.accept_token(3, 0));
+    /* A request this sampler has never seen gets the same answer, for the same reason. */
+    CHECK_OK(s.accept_token(404, 0));
+}
+
+/* Speculation is allowed unless a grammar cannot rewind: masking draft position i walks the
+ * grammar over 0..i-1 and rewinds, so a non-rewinding backend decodes one token at a time. An
+ * unconstrained request must not be slowed that way. */
+TEST(speculation_is_allowed_for_a_request_with_no_grammar) {
+    Sampler s;
+    SimpleVocab v = tiny_vocab();
+    s.attach_vocab(&v);
+    std::string err;
+    CHECK_OK(s.begin_request(4, plain_params(), &err));
+    CHECK(s.allows_speculation(4));
+    /* The same for a request with no sampler state at all, as one that never needed any has. */
+    CHECK(s.allows_speculation(405));
+}
+
+/* A grammar request gets state, advances, and still speculates. The GBNF backend snapshots, so
+ * a constrained request is not silently demoted to one token per step, which would cost several
+ * times the per-token cost of the mask. */
+TEST(a_grammar_request_carries_state_that_advances_and_can_rewind) {
+    Sampler s;
+    SimpleVocab v = tiny_vocab();
+    s.attach_vocab(&v);
+    std::string err;
+
+    SamplingParams sp = plain_params();
+    sp.grammar = "root ::= \"ab\"";
+    CHECK_OK(s.begin_request(5, sp, &err));
+    CHECK(s.has_request(5));
+    CHECK(s.allows_speculation(5));
+    CHECK_OK(s.accept_token(5, 3));        /* the "ab" piece */
+
+    s.end_request(5);
+    CHECK(!s.has_request(5));
+}
+
+/* Requests build_step could not serve are handed back once and cleared, because the caller
+ * cancels them; reporting the same failure next step would cancel a request that is gone. */
+TEST(the_failed_list_is_taken_once_and_is_empty_on_a_quiet_step) {
+    Sampler s;
+    CHECK(s.take_failed().empty());
+    CHECK(s.take_failed().empty());
+}
+
+/* ================================================================== the RNG is the device's */
+
+/* The host reference draws abi/rad_sample.h's uniform bit for bit: the pick on the seed itself and
+ * XTC's coin on its key, exactly what sample_pick and sample_xtc draw. A reference with its own
+ * generator would agree with the device on no seeded draw. */
+TEST(host_rng_is_the_specified_draw) {
+    for (uint64_t seed : { 0ull, 1ull, 12345ull, 0xFFFFFFFFFFFFFFFFull }) {
+        for (uint64_t pos = 0; pos < 64; ++pos) {
+            CHECK_EQ(rng_uniform(seed, pos, RAD_RNG_PICK), rad_sample_uniform01(seed, pos));
+            CHECK_EQ(rng_uniform(seed, pos, RAD_RNG_XTC),
+                     rad_sample_uniform01(seed ^ RAD_SAMPLE_KEY_XTC, pos));
+        }
+    }
+}
+
+/* ================================================================== DRY's breakers, prepared */
+
+/* The scan is bounded as upstream bounds it, plus a count: a breaker longer than 40 bytes is cut
+ * (at a character boundary), a tail longer than 20 tokens is cut, and more than kDryMaxBreakers
+ * breakers are refused, since each is a pass over the whole vocabulary on the scheduler thread
+ * while every other sequence waits. */
+TEST(dry_breakers_are_bounded_the_way_upstream_bounds_them) {
+    SimpleVocab v;
+    for (char c = 'a'; c <= 'z'; ++c) v.add(std::string(1, c));   /* 0..25 */
+
+    /* 50 bytes. The token "x" covers the breaker's first byte and the rest tokenises letter by
+     * letter: 39 tokens after the 40-byte cut, 20 after the tail cut. */
+    std::string long_one = "x";
+    for (int i = 0; i < 49; ++i) long_one.push_back((char)('a' + i % 26));
+    DryBreakers b;
+    CHECK_OK(dry_prepare_breakers(v, { long_one }, &b));
+    size_t longest = 0;
+    for (const auto& e : b.seqs) longest = std::max(longest, e.second.size());
+    CHECK_EQ(longest, (size_t)kDryBreakerMaxTail);
+    CHECK(b.is_head('x' - 'a'));
+    CHECK(!b.is_single('x' - 'a'));
+
+    /* A two-byte character straddling the 40-byte cut is dropped whole, not split: the remaining
+     * prefix is 39 bytes of ASCII, which still tokenises. */
+    std::string straddle(39, 'a');
+    straddle += "\xC3\xA9";                                         /* U+00E9, bytes 40 and 41 */
+    DryBreakers s;
+    CHECK_OK(dry_prepare_breakers(v, { straddle }, &s));
+
+    std::vector<std::string> many(kDryMaxBreakers + 1, "q");
+    DryBreakers m;
+    CHECK_EQ(dry_prepare_breakers(v, many, &m), RAD_E_INVAL);
+    CHECK(m.empty());
+}
+
+TEST(admission_refuses_more_dry_breakers_than_the_scan_takes) {
+    Sampler s;
+    std::string why;
+    SamplingParams sp = plain_params();
+    sp.dry_multiplier = 0.8f;
+    sp.dry_seq_breakers.assign(kDryMaxBreakers + 1, "\n");
+    CHECK_EQ(s.check_request(sp, &why), RAD_E_INVAL);
+    CHECK(why.find("dry_sequence_breakers") != std::string::npos);
+
+    /* With DRY off the list is never scanned, so it is no reason to refuse. (This unconfigured
+     * sampler still refuses, for having no kernels.) */
+    sp.dry_multiplier = 0.0f;
+    why.clear();
+    CHECK(s.check_request(sp, &why) != RAD_E_INVAL);
+    CHECK(why.find("dry_sequence_breakers") == std::string::npos);
+}
+
+/* ================================================================== the chain, end to end
+ *
+ * The real sampler, declared through the real builder and run by libref on the host backend.
+ * Each op can match its schema while the driver stages or issues the wrong thing (a row-relative
+ * history offset, a top-k never issued, a pick overwriting a greedy argmax, DRY never on); only
+ * staging and issue order together decide the token. Every op is moved to the host domain after
+ * the context is built, and device buffers are host memory, so logits and tokens are read
+ * directly. */
+namespace {
+
+struct HostChain {
+    Registry reg;
+    Program  prog;
+    Ctx      ctx;
+    Sampler  s;
+    rad_buf  logits = RAD_NULL_HANDLE, tokens = RAD_NULL_HANDLE;
+    int64_t  nv = 0;
+    bool     loaded = false;   /* libref and the second plugin, when asked for, are in */
+    bool     ok = false;       /* and the chain was declared, built and its context made */
+    int      st = RAD_OK;
+    int64_t  step_no = 0;   /* the engine step the next step() stages for */
+
+    static inline HostChain* cur = nullptr;
+    static void trampoline(RadCtx* c, const RadBatch*) {
+        if (cur) cur->st = cur->s.run(c, cur->logits, cur->tokens);
+    }
+
+    HostChain(int64_t n_vocab, int64_t max_seqs, int max_spec, const VocabView* vocab = nullptr,
+              int64_t max_candidates = 8, const char* second_plugin = nullptr,
+              bool draft_coupling = false, bool verify_block = false, bool verify_traversal = false)
+        : nv(n_vocab) {
+        /* libref alone: it is the implementation under test, and a directory scan would also
+         * pick up whatever else was built beside it. */
+        if (reg.load_plugin(home() + "/kernels/libref.so", 0) < 0) return;
+        /* A second library by name, for an op libref does not carry (the coupling's verify op is
+         * the spechub plugin's, host row included). */
+        if (second_plugin && reg.load_plugin(home() + "/kernels/" + second_plugin, 0) < 0) return;
+        loaded = true;
+        RadModelMeta meta{};
+        meta.arch_id = "sampler_chain";
+        meta.name    = "sampler_chain";
+        meta.n_vocab = n_vocab;
+        RadBuildCtx bc{};
+        bc.rank = 0;
+        bc.world_size = 1;
+        bc.max_seqs = max_seqs;
+        bc.max_tok = max_seqs * (max_spec + 1);
+        bc.max_ctx = 64;
+        bc.max_spec = max_spec;
+        bc.scope = "";
+        Builder b(reg, meta, bc);
+
+        const int64_t rows = max_seqs * (max_spec + 1);
+        RadBufDecl d{};
+        d.dtype = RAD_F32;
+        d.rank = 2;
+        d.shape[0] = rows;
+        d.shape[1] = n_vocab;
+        d.kind = RAD_BUF_PERSIST;
+        d.domain = RAD_DOMAIN_DEVICE;
+        logits = rad_decl_buffer(&b, "logits", &d);
+        d.dtype = RAD_I32;
+        d.shape[1] = 1;
+        tokens = rad_decl_buffer(&b, "tokens", &d);
+
+        SamplerConfig cfg;
+        cfg.n_vocab = n_vocab;
+        cfg.n_vocab_local = n_vocab;
+        cfg.max_seqs = max_seqs;
+        cfg.max_spec = max_spec;
+        cfg.max_hist = 64;
+        cfg.max_candidates = max_candidates;
+        cfg.draft_coupling = draft_coupling;
+        cfg.draft_verify_block = verify_block;
+        cfg.draft_verify_traversal = verify_traversal;
+        if (s.declare(&b, cfg) < 0) return;
+        if (b.finish() < 0) return;
+        prog = std::move(b.program());
+        if (vocab) s.attach_vocab(vocab);
+
+        CtxDesc cd;
+        cd.program = &prog;
+        cd.arch_step = &HostChain::trampoline;
+        /* The pass body is the sampler chain, whose host ops carry each request's sampling state,
+         * so two steps with one batch shape are not one pass. */
+        cd.record_passes = false;
+        if (ctx.init(cd) < 0) return;
+        for (size_t i = 1; i < prog.ops.size(); ++i)
+            if (ctx.set_op_domain((rad_op)i, RAD_DOMAIN_HOST) < 0) return;
+        ok = true;
+    }
+
+    /* One step: begin every request not yet seen, stage the step, write `lg` (n_vocab floats per
+     * sampled position, in staging order) into the logits plane, run the chain and read the
+     * tokens back. */
+    int step(const std::vector<Request*>& reqs, const std::vector<float>& lg,
+             std::vector<int32_t>* out) {
+        for (Request* r : reqs) {
+            if (s.has_request(r->id)) continue;
+            std::string err;
+            const int b = s.begin_request(r->id, r->sp, &err);
+            if (b < 0) return b;
+        }
+        const int bs = s.build_step(reqs, step_no++);
+        if (bs < 0) return bs;
+        int64_t n = 0;
+        s.staged_params(&n);
+        if ((int64_t)lg.size() != n * nv) return RAD_E_SHAPE;
+        std::memcpy(ctx.buf_ptr(logits), lg.data(), lg.size() * sizeof(float));
+        int32_t* t = (int32_t*)ctx.buf_ptr(tokens);
+        for (int64_t i = 0; i < n; ++i) t[i] = -7;
+
+        RadBatch batch{};
+        batch.phase = RAD_PHASE_DECODE;
+        batch.n_tok = n;
+        batch.n_seq = n;
+        cur = this;
+        st = RAD_OK;
+        const int rs = ctx.run_step(&batch);
+        cur = nullptr;
+        if (rs < 0) return rs;
+        if (st < 0) return st;
+        rad_stream_sync(ctx.stream());
+        out->assign(t, t + n);
+        return RAD_OK;
+    }
+
+    int32_t step1(Request& r, const std::vector<float>& lg) {
+        std::vector<int32_t> tok;
+        CHECK_OK(step({ &r }, lg, &tok));
+        return tok.empty() ? -1 : tok[0];
+    }
+};
+
+/* A chain whose libraries are not in the build leaves the case as a missing artifact; one that
+ * loaded but did not build is a failure. */
+#define NEED_CHAIN(ch)                                                                \
+    {                                                                                 \
+        if (!(ch).loaded)                                                             \
+            ARTIFACT_MISSING(home() + "/kernels: libref or the second plugin");       \
+        REQUIRE((ch).ok);                                                             \
+    }
+
+Request make_req(uint64_t id, std::vector<int32_t> prompt, const SamplingParams& sp) {
+    Request r;
+    r.id = id;
+    r.prompt = std::move(prompt);
+    r.sp = sp;
+    return r;
+}
+
+/* The per-round states the engine binds after a live commit: `rounds` sampled states of `id`,
+ * each at `first_pos + rd - 1`, proposing the matching draft token. */
+void couple_states(uint64_t id, uint64_t seed, const int32_t* draft, int rounds,
+                   uint64_t first_pos, RadMtpCoupleState* out) {
+    for (int rd = 1; rd <= rounds; ++rd) {
+        RadMtpCoupleState& c = out[rd - 1];
+        c = RadMtpCoupleState{};
+        c.draw.seq  = id;
+        c.draw.seed = seed;
+        c.draw.mode = 1;
+        c.round     = rd;
+        c.status    = 1;
+        c.count     = 1;
+        c.x         = draft[rd - 1];
+        for (int i = 0; i < 8; ++i) c.ids[i] = -1;
+        c.ids[0]    = c.x;
+        c.q[0]      = 1.0;
+        c.pos       = first_pos + (uint64_t)(rd - 1);
+    }
+}
+
+SamplingParams greedy_params() {
+    SamplingParams sp;
+    sp.temp = 0.0f;
+    return sp;
+}
+
+double log_sum_exp(const std::vector<float>& lg) {
+    double z = 0.0;
+    for (float v : lg) z += std::exp((double)v);
+    return std::log(z);
+}
+
+int declare_sampler_only(Registry& reg, Sampler& s, const SamplerConfig& cfg,
+                         const char* tag = "sampler_split", int64_t max_tok = 2,
+                         int max_spec = 0) {
+    RadModelMeta meta{};
+    meta.arch_id = tag;
+    meta.name = tag;
+    RadBuildCtx bc{};
+    bc.world_size = cfg.world_size;
+    bc.max_seqs = cfg.max_seqs;
+    bc.max_tok = max_tok;
+    bc.max_ctx = 64;
+    bc.max_spec = max_spec;
+    bc.scope = "";
+    Builder b(reg, meta, bc);
+    return s.declare(&b, cfg);
+}
+
+Request bind_couple_req(HostChain& ch, uint64_t id, std::vector<int32_t> prompt,
+                        const int32_t* draft, int n_draft, RadMtpCoupleState* out_bound = nullptr) {
+    SamplingParams sp;
+    sp.temp = 1.0f;
+    Request r = make_req(id, std::move(prompt), sp);
+    r.draft = draft;
+    r.n_draft = n_draft;
+    std::string err;
+    CHECK_OK(ch.s.begin_request(r.id, r.sp, &err));
+    RadMtpCoupleState local[8];
+    RadMtpCoupleState* dst = out_bound ? out_bound : local;
+    couple_states(r.id, r.sp.seed, draft, n_draft, rad_mtp_couple_verify_pos(r.output.size(), 1),
+                  dst);
+    CHECK_OK(ch.s.set_mtp_couple(r.id, dst, n_draft));
+    return r;
+}
+
+}  /* namespace */
+
+/* A second sampled row is penalised too. Two greedy sequences whose histories both hold token 0,
+ * with a repetition penalty that takes token 0 below token 1: each row must pick 1. Each row's
+ * history offset is within its own row, so row 1 reads row 1. */
+TEST(every_sampled_row_is_penalised_against_its_own_history) {
+    HostChain ch(4, 2, 0);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.rep_penalty = 10.0f;
+    Request a = make_req(1, { 0, 2 }, sp);
+    Request b = make_req(2, { 3, 0 }, sp);
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &a, &b }, { 3.0f, 2.9f, -5.0f, -5.0f,  3.0f, 2.9f, -5.0f, -5.0f }, &tok));
+    CHECK_EQ(tok[0], 1);
+    CHECK_EQ(tok[1], 1);
+
+    int64_t n = 0;
+    const DeviceSampleParams* p = ch.s.staged_params(&n);
+    CHECK_EQ(n, (int64_t)2);
+    CHECK_EQ(p[1].hist_off, 0);
+    CHECK_EQ(p[1].hist_len, 2);
+}
+
+/* A draft position is penalised against the drafts before it. The token at draft position k is
+ * emitted only if drafts 0..k-1 are, so they are part of the output it is judged against, as one
+ * token at a time would be. */
+TEST(a_draft_position_is_penalised_against_the_drafts_before_it) {
+    HostChain ch(4, 1, 1);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.rep_penalty = 10.0f;
+    Request a = make_req(1, { 0 }, sp);
+    const int32_t draft[1] = { 1 };
+    a.n_draft = 1;
+    a.draft = draft;
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &a }, { 2.0f, 3.0f, 0.0f, 0.0f,  0.0f, 3.0f, 2.0f, 0.0f }, &tok));
+    CHECK_EQ(tok[0], 1);                  /* history {0}: token 1 stands */
+    CHECK_EQ(tok[1], 2);                  /* history {0, 1}: token 1 is penalised below 2 */
+
+    int64_t n = 0;
+    const DeviceSampleParams* p = ch.s.staged_params(&n);
+    CHECK_EQ(p[0].hist_len, 1);
+    CHECK_EQ(p[1].hist_len, 2);
+}
+
+/* A greedy row keeps its argmax beside a sampled row. The batch mixes both paths, so the argmax
+ * and the candidate chain each run over every row; the greedy row's logits are nearly flat, so a
+ * draw would land on its argmax only about a quarter of the time. */
+TEST(a_greedy_row_keeps_its_argmax_beside_a_sampled_row) {
+    HostChain ch(4, 2, 0);
+    NEED_CHAIN(ch)
+    SamplingParams sampled;
+    sampled.temp = 1.0f;
+    sampled.top_k = 2;
+    for (uint64_t seed = 1; seed <= 16; ++seed) {
+        SamplingParams g = greedy_params();
+        g.seed = seed;
+        sampled.seed = seed;
+        Request a = make_req(10 + seed, { 1 }, g);
+        Request b = make_req(100 + seed, { 1 }, sampled);
+        std::vector<int32_t> tok;
+        CHECK_OK(ch.step({ &a, &b }, { 1.0f, 1.1f, 1.0f, 1.0f,  -80.0f, -80.0f, 0.0f, -80.0f },
+                         &tok));
+        CHECK_EQ(tok[0], 1);
+        CHECK_EQ(tok[1], 2);
+        ch.s.end_request(a.id);
+        ch.s.end_request(b.id);
+    }
+}
+
+/* Whether the vocabulary-wide temperature stage was ever issued: the first sample_temp the
+ * sampler declares, over n_vocab columns (the second runs over the candidates). */
+static bool vocab_temp_issued(const HostChain& ch) {
+    for (const rad::OpInfo& o : ch.prog.ops) {
+        long long nv = 0;
+        if (o.op == "sample_temp" && o.base.get_i("n_vocab", &nv) && nv == ch.nv) return o.issued;
+    }
+    CHECK(!"no vocabulary-wide sample_temp declared");
+    return false;
+}
+
+/* sample_temp leaves a row at temperature 0 or 1 as it is, so a step whose chain rows are all one
+ * of those does not issue it; a row at any other temperature does. The tokens are the same either
+ * way. */
+TEST(the_temperature_stage_runs_only_where_a_row_is_scaled) {
+    const std::vector<float> lg = { -80.0f, 0.0f, -80.0f, -80.0f, -80.0f, -80.0f, -80.0f, -80.0f,
+                                    -80.0f, -80.0f, -80.0f, -80.0f, -80.0f, -80.0f, -80.0f, -80.0f };
+    struct Case { float temp; bool logprobs; bool temp_last; bool issued; };
+    for (const Case cs : { Case{ 1.0f, false, false, false },   /* plain sampling */
+                           Case{ 0.0f, true,  false, false },   /* greedy as a top-1 chain row */
+                           Case{ 0.7f, false, false, true  },
+                           Case{ 0.7f, false, true,  false } }) {   /* scaled in the late stage */
+        HostChain ch(16, 1, 0);
+        NEED_CHAIN(ch)
+        SamplingParams sp;
+        sp.temp = cs.temp;
+        sp.top_k = 4;
+        sp.seed = 3;
+        sp.temp_last = cs.temp_last;
+        if (cs.logprobs) sp.n_probs = 2;
+        Request a = make_req(1, { 0 }, sp);
+        CHECK_EQ(ch.step1(a, lg), 1);
+        CHECK_EQ(vocab_temp_issued(ch), cs.issued);
+    }
+}
+
+/* top_k = 0 means the whole candidate width, not no candidates. The candidate planes are
+ * transient, so a step that skipped top-k would hand the pick whatever they last held. Two steps
+ * with different winners: each must sample from its own logits. */
+TEST(a_top_k_of_zero_samples_this_steps_candidates) {
+    HostChain ch(4, 1, 0);
+    NEED_CHAIN(ch)
+    SamplingParams sp;
+    sp.temp = 1.0f;
+    sp.top_k = 0;
+    sp.seed = 5;
+    Request a = make_req(1, { 0 }, sp);
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &a }, { -80.0f, -80.0f, 0.0f, -80.0f }, &tok));
+    CHECK_EQ(tok[0], 2);
+    CHECK_OK(ch.step({ &a }, { -80.0f, -80.0f, -80.0f, 0.0f }, &tok));
+    CHECK_EQ(tok[0], 3);
+}
+
+/* Logprobs are the raw distribution's, read before any stage. A greedy row asking for them is
+ * staged as a top-1 chain row, and its token and alternatives come back against the normaliser of
+ * the logits the model wrote. */
+TEST(logprobs_are_the_raw_distributions) {
+    HostChain ch(32, 1, 0);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.n_probs = 3;
+    Request a = make_req(1, { 30 }, sp);
+    std::vector<float> lg(32, 0.0f);
+    lg[7] = 4.0f; lg[3] = 4.0f; lg[9] = 2.0f;
+    const int32_t t = ch.step1(a, lg);
+    CHECK_EQ(t, 3);                           /* the tie goes to the lower id */
+
+    int64_t n = 0;
+    const DeviceSampleParams* p = ch.s.staged_params(&n);
+    CHECK((p[0].flags & RAD_SP_LOGPROBS) != 0);
+    CHECK((p[0].flags & RAD_SP_GREEDY) == 0);
+    CHECK_EQ(p[0].top_k, 1);
+
+    const double lz = log_sum_exp(lg);
+    TokenLogprobs lp;
+    CHECK_OK(ch.s.logprobs_for(0, t, &lp));
+    CHECK_NEAR(lp.logprob, 4.0 - lz, 1e-5);
+    CHECK_EQ(lp.n_top, 3);
+    CHECK_EQ(lp.top_id[0], 3);
+    CHECK_EQ(lp.top_id[1], 7);
+    CHECK_EQ(lp.top_id[2], 9);
+    CHECK_NEAR(lp.top_lp[2], 2.0 - lz, 1e-5);
+    /* A row that was not staged for logprobs has none, and asking is the caller's error. */
+    CHECK_EQ(ch.s.logprobs_for(1, 0, &lp), RAD_E_STATE);
+}
+
+namespace {
+
+/* The summary holds 21 pairs (RAD_MAX_LOGPROBS + 1), so a token is outside it only behind 21
+ * larger or tied ones: tokens 0..20 at `hi` fill it, and token 21 at `at` is the first outside (at
+ * `hi` too, it loses the tie to every lower id). The rest of a 32-token vocabulary sits at
+ * `rest`. The prompt is `head`, 0..20 twice, then `tail`, so the penalties count each of 0..20
+ * twice. */
+std::vector<float> outside_logits(float hi, float at, float rest) {
+    std::vector<float> lg(32, rest);
+    for (int t = 0; t <= 20; ++t) lg[(size_t)t] = hi;
+    lg[21] = at;
+    return lg;
+}
+std::vector<int32_t> outside_prompt(std::vector<int32_t> head, const std::vector<int32_t>& tail) {
+    for (int k = 0; k < 2; ++k)
+        for (int32_t t = 0; t <= 20; ++t) head.push_back(t);
+    head.insert(head.end(), tail.begin(), tail.end());
+    return head;
+}
+
+}  /* namespace */
+
+/* A token outside the raw summary is recovered from the value it was drawn at. Tokens 0..21 tie at
+ * 5, so the summary holds 0..20; the penalties push those to 5/1.25 - 2 = 2 and token 21 to
+ * 5/1.25 - 1 = 3, which is chosen, and its raw logit is the candidate value with temperature,
+ * frequency and repetition undone. */
+TEST(a_chosen_token_outside_the_summary_has_its_raw_logprob) {
+    HostChain ch(32, 1, 0);
+    NEED_CHAIN(ch)
+    SamplingParams sp;
+    sp.top_k = 1;
+    sp.temp = 0.5f;
+    sp.rep_penalty = 1.25f;
+    sp.freq_penalty = 1.0f;
+    sp.n_probs = 0;
+    Request a = make_req(1, outside_prompt({}, { 21 }), sp);
+    const std::vector<float> lg = outside_logits(5.0f, 5.0f, 0.0f);
+    const int32_t t = ch.step1(a, lg);
+    CHECK_EQ(t, 21);
+
+    TokenLogprobs lp;
+    CHECK_OK(ch.s.logprobs_for(0, t, &lp));
+    CHECK_NEAR(lp.logprob, 5.0 - log_sum_exp(lg), 1e-5);
+    CHECK_EQ(lp.n_top, 0);
+}
+
+/* A negative logit's repetition penalty is undone on its own side of zero, and the presence
+ * penalty is added back with the frequency one. Token 21's raw logit is -1: repetition makes it
+ * -1.25, frequency (once) and presence take it to -13.25, and tokens 0..20 (5/1.25 - 20 - 2 = -18)
+ * and the rest (-30) fall below it. Inverting: -13.25 + 10 + 2 = -1.25, divided by 1.25 is -1. */
+TEST(a_negative_penalised_logit_has_its_raw_logprob) {
+    HostChain ch(32, 1, 0);
+    NEED_CHAIN(ch)
+    SamplingParams sp;
+    sp.top_k = 1;
+    sp.temp = 0.5f;
+    sp.rep_penalty = 1.25f;
+    sp.freq_penalty = 10.0f;
+    sp.pres_penalty = 2.0f;
+    sp.n_probs = 2;
+    Request a = make_req(1, outside_prompt({}, { 21 }), sp);
+    const std::vector<float> lg = outside_logits(5.0f, -1.0f, -30.0f);
+    const int32_t t = ch.step1(a, lg);
+    CHECK_EQ(t, 21);
+
+    const double lz = log_sum_exp(lg);
+    TokenLogprobs lp;
+    CHECK_OK(ch.s.logprobs_for(0, t, &lp));
+    CHECK_NEAR(lp.logprob, -1.0 - lz, 1e-5);
+    CHECK_EQ(lp.n_top, 2);
+    CHECK_EQ(lp.top_id[0], 0);
+    CHECK_NEAR(lp.top_lp[0], 5.0 - lz, 1e-5);
+}
+
+/* Only the penalty window is counted back. Token 21 opens the history three times, but the last 42
+ * tokens (penalty_last_n) are 0..20 twice, so the stage never penalised it: 0..20 drop to 2 and 21
+ * stays at 5. Counting the whole staged history would add 3 back and multiply by 1.25. */
+TEST(a_logprob_counts_only_the_penalty_window_back) {
+    HostChain ch(32, 1, 0);
+    NEED_CHAIN(ch)
+    SamplingParams sp;
+    sp.top_k = 1;
+    sp.temp = 0.5f;
+    sp.rep_penalty = 1.25f;
+    sp.freq_penalty = 1.0f;
+    sp.penalty_last_n = 42;
+    sp.n_probs = 0;
+    Request a = make_req(1, outside_prompt({ 21, 21, 21 }, {}), sp);
+    const std::vector<float> lg = outside_logits(5.0f, 5.0f, 0.0f);
+    const int32_t t = ch.step1(a, lg);
+    CHECK_EQ(t, 21);
+    int64_t n = 0;
+    CHECK_EQ(ch.s.staged_params(&n)[0].hist_len, 45);
+
+    TokenLogprobs lp;
+    CHECK_OK(ch.s.logprobs_for(0, t, &lp));
+    CHECK_NEAR(lp.logprob, 5.0 - log_sum_exp(lg), 1e-5);
+}
+
+/* Temperature last is undone from the late stage's row. A sampled row (top_k 2, since top_k 1 is
+ * greedy and has no late stage), so the early row runs at 1 and the late one at 0.5 over the two
+ * candidates: token 21 at (5/1.25 - 20) / 0.5 = -32 against -72 for the runner-up, a draw that
+ * cannot go the other way. Only the late temperature takes -32 back to -16 before the penalties
+ * are undone. */
+TEST(a_temperature_last_row_has_its_raw_logprob) {
+    HostChain ch(32, 1, 0);
+    NEED_CHAIN(ch)
+    SamplingParams sp;
+    sp.top_k = 2;
+    sp.temp = 0.5f;
+    sp.temp_last = true;
+    sp.rep_penalty = 1.25f;
+    sp.freq_penalty = 20.0f;
+    sp.n_probs = 0;
+    Request a = make_req(1, outside_prompt({}, { 21 }), sp);
+    const std::vector<float> lg = outside_logits(5.0f, 5.0f, -100.0f);
+    const int32_t t = ch.step1(a, lg);
+    CHECK_EQ(t, 21);
+    int64_t n = 0;
+    CHECK_EQ(ch.s.staged_params(&n)[0].temp, 1.0f);
+
+    TokenLogprobs lp;
+    CHECK_OK(ch.s.logprobs_for(0, t, &lp));
+    CHECK_NEAR(lp.logprob, 5.0 - log_sum_exp(lg), 1e-5);
+}
+
+/* A row with no finite logit has no logprobs and says so, rather than reporting -inf or NaN: the
+ * step still runs, and the engine fails the one request (Engine::row_logprobs). */
+TEST(a_row_with_no_finite_logit_has_no_logprobs) {
+    HostChain ch(32, 1, 0);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.n_probs = 3;
+    Request a = make_req(1, { 1 }, sp);
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &a }, std::vector<float>(32, -INFINITY), &tok));
+    TokenLogprobs lp;
+    lp.token = 7;
+    CHECK_EQ(ch.s.logprobs_for(0, tok[0], &lp), RAD_E_INVAL);
+    CHECK_EQ(lp.token, -1);
+}
+
+/* The ranks' summaries merge by rescaling to the larger maximum. Rank 0's shard has maximum 2 and
+ * normaliser 3, rank 1's maximum 5 and normaliser 1.5; their pairs interleave by value, a tie
+ * across ranks going to the lower id. A rank whose normaliser is not finite contributes nothing,
+ * and with no rank left there is no normaliser. */
+TEST(split_vocabulary_logprob_summaries_merge_across_ranks) {
+    const float rows[2][8] = {
+        { 2.0f, 3.0f,   5.0f, 2.0f,   1.0f, 1.0f,  -1.0f, -INFINITY },
+        { 5.0f, 1.5f,  40.0f, 5.0f,  41.0f, 2.0f,  42.0f, 0.5f },
+    };
+    double lz = 0.0;
+    int32_t id[8];
+    float   v[8];
+    CHECK_EQ(merge_logprob_rows(&rows[0][0], 2, 3, &lz, id, v, 8), 5);
+    CHECK_NEAR(lz, std::log(3.0 * std::exp(2.0) + 1.5 * std::exp(5.0)), 1e-6);
+    const int32_t want[5] = { 40, 5, 41, 1, 42 };
+    for (int j = 0; j < 5; ++j) CHECK_EQ(id[j], want[j]);
+    CHECK_EQ(v[1], 2.0f);
+    CHECK_EQ(merge_logprob_rows(&rows[0][0], 2, 3, &lz, id, v, 2), 2);
+
+    float dead[2][8];
+    std::memcpy(dead, rows, sizeof dead);
+    dead[1][1] = NAN;
+    CHECK_EQ(merge_logprob_rows(&dead[0][0], 2, 3, &lz, id, v, 8), 2);
+    CHECK_NEAR(lz, 2.0 + std::log(3.0), 1e-6);
+    CHECK_EQ(id[0], 5);
+    dead[0][1] = 0.0f;
+    CHECK_EQ(merge_logprob_rows(&dead[0][0], 2, 3, &lz, id, v, 8), 0);
+    CHECK(std::isnan(lz));
+}
+
+/* DRY is undone too. "22 23" ended the history once before, followed by 21, so DRY takes its
+ * multiplier off token 21 (5 - 1 - 0.5 = 3.5); tokens 0..20 appear twice and lose more to the
+ * frequency penalty (5 - 2 = 3), so 21 is chosen from outside the summary and its raw logit needs
+ * DRY, the penalties and temperature all undone. */
+TEST(a_dry_penalised_token_has_its_raw_logprob) {
+    HostChain ch(32, 1, 0);
+    NEED_CHAIN(ch)
+    SamplingParams sp;
+    sp.top_k = 1;
+    sp.temp = 0.8f;
+    sp.freq_penalty = 1.0f;
+    sp.dry_multiplier = 0.5f;
+    sp.dry_base = 1.75f;
+    sp.dry_allowed_length = 2;
+    sp.n_probs = 0;
+    Request a = make_req(1, outside_prompt({ 22, 23, 21 }, { 22, 23 }), sp);
+    const std::vector<float> lg = outside_logits(5.0f, 5.0f, 0.0f);
+    const int32_t t = ch.step1(a, lg);
+    CHECK_EQ(t, 21);
+    int64_t n = 0;
+    CHECK((ch.s.staged_params(&n)[0].flags & RAD_SP_DRY) != 0);
+
+    TokenLogprobs lp;
+    CHECK_OK(ch.s.logprobs_for(0, t, &lp));
+    CHECK_NEAR(lp.logprob, 5.0 - log_sum_exp(lg), 1e-5);
+}
+
+TEST(admission_refuses_more_than_twenty_logprobs) {
+    Sampler s;
+    SamplingParams sp;
+    sp.n_probs = RAD_MAX_LOGPROBS + 1;
+    std::string why;
+    CHECK(s.check_request(sp, &why) < 0);
+    CHECK(why.find("logprobs") != std::string::npos);
+}
+
+/* repeat_last_n = 0 turns the penalties off, as in llama.cpp; it does not mean "the whole
+ * history". */
+TEST(a_penalty_window_of_zero_leaves_the_logits_alone) {
+    HostChain ch(4, 1, 0);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.rep_penalty = 10.0f;
+    sp.penalty_last_n = 0;
+    Request a = make_req(1, { 0 }, sp);
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &a }, { 3.0f, 2.9f, -5.0f, -5.0f }, &tok));
+    CHECK_EQ(tok[0], 0);
+    int64_t n = 0;
+    CHECK_EQ(ch.s.staged_params(&n)[0].flags & RAD_SP_PENALTY, 0);
+}
+
+/* DRY runs with no breakers, as llama.cpp's does. History "a b c a b": c would extend the repeat
+ * "a b" and is penalised by 1 * 2^0, which takes it from the top logit to below the rest. */
+TEST(dry_runs_without_sequence_breakers) {
+    HostChain ch(4, 1, 0);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.dry_multiplier = 1.0f;
+    sp.dry_base = 2.0f;
+    sp.dry_allowed_length = 2;
+    Request a = make_req(1, { 0, 1, 2, 0, 1 }, sp);
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &a }, { 0.0f, 0.0f, 0.5f, 0.0f }, &tok));
+    CHECK_EQ(tok[0], 0);
+}
+
+/* The breakers reach the kernel, both halves. Vocabulary b, \n, c, d, y; "\n" is the breaker.
+ *
+ * History "b \n c d y b \n c d": the suffix "b \n c d" repeats and y followed it, a repeat of 4
+ * and a penalty of 2^(4-2) = 4 with no breakers. The \n caps the countable repeat at 2, so with
+ * the breaker the penalty is 2^0 = 1.
+ *
+ * History "c d \n c d": the continuation of "c d" is "\n", a breaker, never penalised. */
+TEST(dry_sequence_breakers_cap_the_repeat_and_exempt_themselves) {
+    SimpleVocab v({ "b", "\n", "c", "d", "y" });
+    HostChain ch(5, 1, 0, &v);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.dry_multiplier = 1.0f;
+    sp.dry_base = 2.0f;
+    sp.dry_allowed_length = 2;
+
+    const std::vector<float> lg = { 1.0f, 1.0f, 1.0f, 1.0f, 2.5f };
+    std::vector<int32_t> tok;
+    Request plain = make_req(1, { 0, 1, 2, 3, 4, 0, 1, 2, 3 }, sp);
+    CHECK_OK(ch.step({ &plain }, lg, &tok));
+    CHECK_EQ(tok[0], 0);                  /* y at 2.5 - 4: below everything */
+
+    SamplingParams with = sp;
+    with.dry_seq_breakers = { "\n" };
+    Request capped = make_req(2, { 0, 1, 2, 3, 4, 0, 1, 2, 3 }, with);
+    CHECK_OK(ch.step({ &capped }, lg, &tok));
+    CHECK_EQ(tok[0], 4);                  /* y at 2.5 - 1: still the top */
+    int64_t n = 0;
+    CHECK_EQ(ch.s.staged_params(&n)[0].dry_rep_limit, 2);
+
+    const std::vector<float> nl = { 1.0f, 1.5f, 1.0f, 1.0f, 1.0f };
+    Request exempt = make_req(3, { 2, 3, 1, 2, 3 }, with);
+    CHECK_OK(ch.step({ &exempt }, nl, &tok));
+    CHECK_EQ(tok[0], 1);                  /* \n is not penalised */
+    Request not_exempt = make_req(4, { 2, 3, 1, 2, 3 }, sp);
+    CHECK_OK(ch.step({ &not_exempt }, nl, &tok));
+    CHECK_EQ(tok[0], 0);                  /* without the breaker it is */
+}
+
+/* The host reference and the chain draw the same token: same uniform, same walk order (the
+ * candidate set in descending logit order), so over a distribution with no near-ties at the draw
+ * they agree token for token. */
+TEST(the_host_reference_and_the_chain_draw_the_same_token) {
+    HostChain ch(4, 1, 0);
+    NEED_CHAIN(ch)
+    const std::vector<float> lg = { 0.1f, 0.9f, 0.4f, -0.3f };
+    int agree = 0, total = 0;
+    for (uint64_t pos = 0; pos < 48; ++pos) {
+        SamplingParams sp;
+        sp.temp = 1.0f;
+        sp.seed = 77;
+        Request a = make_req(1000 + pos, {}, sp);
+        std::vector<int32_t> out(pos, 0);
+        a.output = out;                                   /* the draw's position is n_out */
+        std::vector<int32_t> tok;
+        CHECK_OK(ch.step({ &a }, lg, &tok));
+        HostRefInput in;
+        in.pos = pos;
+        const int32_t want = host_sample(lg.data(), 4, sp, in);
+        ++total;
+        if (tok[0] == want) ++agree;
+        ch.s.end_request(a.id);
+    }
+    CHECK_EQ(agree, total);
+}
+
+/* Over a split vocabulary a greedy row is a top-1 chain row, staged without the greedy flag: every
+ * candidate stage skips a flagged row, and this one must pass through top-k, the gather and the
+ * merge to become a global token id. */
+TEST(a_greedy_row_over_a_split_vocabulary_is_staged_as_a_chain_row) {
+    /* Staging only: nothing runs, so the ops need not resolve, but with libref loaded they do and
+     * declare has nothing to report. */
+    Registry reg;
+    (void)reg.load_plugin(home() + "/kernels/libref.so", 0);
+    Sampler s;
+    SamplerConfig cfg;
+    cfg.n_vocab = 64; cfg.n_vocab_local = 32; cfg.max_seqs = 2; cfg.world_size = 2;
+    cfg.rank = 1; cfg.vocab_off = 32; cfg.max_hist = 16; cfg.max_candidates = 8;
+    CHECK_OK(declare_sampler_only(reg, s, cfg));
+
+    Request a = make_req(1, { 3 }, greedy_params());
+    CHECK_OK(s.build_step({ &a }));
+    int64_t n = 0;
+    const DeviceSampleParams* p = s.staged_params(&n);
+    CHECK_EQ(n, (int64_t)1);
+    CHECK_EQ(p[0].top_k, 1);
+    CHECK_EQ(p[0].flags & RAD_SP_GREEDY, 0);
+
+    CHECK_OK(s.build_greedy(2));
+    p = s.staged_params(&n);
+    CHECK_EQ(p[1].flags & RAD_SP_GREEDY, 0);
+    CHECK_EQ(p[1].top_k, 1);
+}
+
+/* Over a split vocabulary the merge holds every rank's candidates in one workgroup, 4096 pairs at
+ * most (kSampleMergeCandidates, libr4d's sample_merge_topk). At two and four ranks the default
+ * width of 1024 a rank fits; at eight it would ask 8192 and the step's merge would find no kernel,
+ * so declare narrows it to 512 and admission refuses a wider top_k instead. */
+TEST(the_candidate_width_over_a_split_vocabulary_is_what_the_merge_holds) {
+    Registry reg;
+    (void)reg.load_plugin(home() + "/kernels/libref.so", 0);
+    for (int world : { 2, 4, 8 }) {
+        Sampler s;
+        SamplerConfig cfg;
+        cfg.n_vocab = 2048 * (int64_t)world; cfg.n_vocab_local = 2048; cfg.max_seqs = 2;
+        cfg.world_size = world; cfg.rank = world - 1;
+        cfg.vocab_off = 2048 * (int64_t)(world - 1); cfg.max_hist = 16;
+        CHECK_OK(declare_sampler_only(reg, s, cfg));
+
+        const int64_t width = world == 8 ? 512 : kSampleCandidates;
+        SamplingParams sp = greedy_params();
+        std::string why;
+        sp.top_k = (int)width;
+        CHECK_OK(s.check_request(sp, &why));
+        sp.top_k = (int)width + 1;
+        CHECK_EQ(s.check_request(sp, &why), RAD_E_INVAL);
+        CHECK(why.find("candidate width of " + std::to_string(width)) != std::string::npos);
+    }
+}
+
+/* Triggers are resolved at admission, with special tokens recognised: a one-token word becomes an
+ * id, a longer word is scanned for as bytes, a token trigger that is not one token is a bad
+ * request, and a regular expression is refused by name (it would be matched over the reply once
+ * per token on the scheduler thread). */
+TEST(admission_resolves_grammar_triggers_and_refuses_a_regular_expression) {
+    SimpleVocab v({ "a", "b", "<call>", "\n" });
+    HostChain ch(4, 1, 0, &v);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.grammar = "root ::= \"<call>\\n\" \"a\"+";
+    sp.grammar_lazy = true;
+    std::string why;
+
+    sp.grammar_triggers = { { 1, "<call>\n" } };
+    CHECK_OK(ch.s.check_request(sp, &why));
+    sp.grammar_triggers = { { 1, "<call>" } };
+    CHECK_OK(ch.s.check_request(sp, &why));
+    sp.grammar_triggers = { { 0, "<call>\n" } };
+    CHECK_EQ(ch.s.check_request(sp, &why), RAD_E_INVAL);
+    sp.grammar_triggers = { { 2, "<call>\\s*" } };
+    why.clear();
+    CHECK_EQ(ch.s.check_request(sp, &why), RAD_E_UNSUPPORTED);
+    CHECK(why.find("regular expression") != std::string::npos);
+    sp.grammar_triggers = { { 3, "^(<call>)[\\s\\S]*" } };
+    CHECK_EQ(ch.s.check_request(sp, &why), RAD_E_UNSUPPORTED);
+}
+
+/* A minimum keeps the close token out until enough body tokens have been emitted. At an equal
+ * maximum the same next position is forced closed. */
+TEST(thinking_bounds_hold_the_block_open_then_close_it_at_the_maximum) {
+    HostChain ch(8, 1, 0);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.reasoning.close = 5;
+    sp.reasoning.starts_open = true;
+    sp.thinking_min_tokens = 2;
+    sp.thinking_budget = 2;
+    std::vector<float> lg(8, 0.0f);
+    lg[5] = 9.0f;                         /* the model wants to close immediately */
+    lg[1] = 5.0f;
+    std::vector<int32_t> tok;
+    Request r = make_req(1, { 3 }, sp);
+
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    CHECK_EQ(tok[0], 1);                  /* zero body tokens: close suppressed */
+    r.output.push_back(1);
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    CHECK_EQ(tok[0], 1);                  /* one body token: still suppressed */
+    r.output.push_back(1);
+    lg[1] = 10.0f;                        /* at two, the maximum wins */
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    CHECK_EQ(tok[0], 5);
+}
+
+TEST(a_thinking_minimum_follows_each_speculative_tree_path) {
+    HostChain ch(8, 1, 3);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.reasoning.close = 5;
+    sp.reasoning.starts_open = true;
+    sp.thinking_min_tokens = 2;
+    std::vector<float> lg(4 * 8, 0.0f);
+    for (int row = 0; row < 4; ++row) {
+        lg[row * 8 + 5] = 9.0f;
+        lg[row * 8 + 1] = 5.0f;
+    }
+    Request r = make_req(1, { 3 }, sp);
+    const int32_t draft[3] = { 1, 1, 1 };
+    const int32_t parent[3] = { 0, 1, 1 };  /* two depth-two siblings */
+    r.n_draft = 3;
+    r.draft = draft;
+    r.draft_parent = parent;
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+
+    int64_t n = 0;
+    const DeviceSampleParams* p = ch.s.staged_params(&n);
+    CHECK_EQ(n, 4);
+    CHECK((p[0].flags & RAD_SP_MASK) != 0);  /* depth zero: close suppressed */
+    CHECK((p[1].flags & RAD_SP_MASK) != 0);  /* depth one: close suppressed */
+    CHECK_EQ(p[2].flags & RAD_SP_MASK, 0);   /* first depth-two branch may close */
+    CHECK_EQ(p[3].flags & RAD_SP_MASK, 0);   /* so may its sibling */
+    CHECK_EQ((ch.s.staged_mask(0)[0] >> 5) & 1u, 0u);
+    CHECK_EQ((ch.s.staged_mask(1)[0] >> 5) & 1u, 0u);
+}
+
+/* A thinking budget closes the reasoning block where the body reaches it, walked over the
+ * speculative window as a grammar is: position k counts the committed reply and drafts 0..k-1, so
+ * a window crossing the budget is forced from the first position past it, and a draft that closes
+ * the block itself frees every position behind it. Token 1 wins every row's logits, so a row
+ * returning 5 was forced. */
+TEST(a_thinking_budget_forces_the_close_from_the_position_that_spends_it) {
+    HostChain ch(8, 1, 2);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.reasoning.close = 5;
+    sp.reasoning.starts_open = true;
+    sp.thinking_budget = 2;
+    std::vector<float> lg(3 * 8, 0.0f);
+    for (int r = 0; r < 3; ++r) lg[(size_t)r * 8 + 1] = 5.0f;
+    std::vector<int32_t> tok;
+
+    Request a = make_req(1, { 3 }, sp);
+    a.output = { 1 };
+    int32_t da[2] = { 2, 2 };
+    a.n_draft = 2;
+    a.draft = da;
+    CHECK_OK(ch.step({ &a }, lg, &tok));
+    CHECK_EQ(tok[0], 1);                   /* one body token: within the budget */
+    CHECK_EQ(tok[1], 5);                   /* behind a draft that makes it two */
+    CHECK_EQ(tok[2], 5);
+
+    Request b = make_req(2, { 3 }, sp);
+    b.output = { 1 };
+    int32_t db[2] = { 5, 2 };
+    b.n_draft = 2;
+    b.draft = db;
+    CHECK_OK(ch.step({ &b }, lg, &tok));
+    CHECK_EQ(tok[0], 1);
+    CHECK_EQ(tok[1], 1);                   /* the draft closed the block: nothing left to force */
+    CHECK_EQ(tok[2], 1);
+}
+
+/* The committed reply is counted across steps, and only from where the block opens: a reply that
+ * opens its own block counts from its opener, and one that starts any other way has no block to
+ * budget. Sampled, not greedy, so the mask decides rather than an argmax that happens to agree. */
+TEST(a_thinking_budget_counts_the_reply_across_steps_and_only_inside_the_block) {
+    HostChain ch(8, 2, 0);
+    NEED_CHAIN(ch)
+    SamplingParams sp;
+    sp.temp = 1.0f;
+    sp.reasoning.open = 4;
+    sp.reasoning.close = 5;
+    sp.thinking_budget = 1;
+    std::vector<float> lg(2 * 8, 0.0f);
+    lg[1] = 40.0f;
+    lg[8 + 1] = 40.0f;
+    std::vector<int32_t> tok;
+
+    Request opens = make_req(1, { 3 }, sp);
+    Request plain = make_req(2, { 3 }, sp);
+    opens.output = { 4 };                  /* the opener: the block starts, nothing in it yet */
+    plain.output = { 2 };                  /* no opener first: there is no block */
+    CHECK_OK(ch.step({ &opens, &plain }, lg, &tok));
+    CHECK_EQ(tok[0], 1);
+    CHECK_EQ(tok[1], 1);
+
+    opens.output.push_back(1);             /* one body token: the budget is spent */
+    plain.output.push_back(1);
+    CHECK_OK(ch.step({ &opens, &plain }, lg, &tok));
+    CHECK_EQ(tok[0], 5);
+    CHECK_EQ(tok[1], 1);
+
+    opens.output.push_back(5);             /* closed: the answer is free again */
+    CHECK_OK(ch.step({ &opens, &plain }, lg, &tok));
+    CHECK_EQ(tok[0], 1);
+}
+
+/* grammar_after_reasoning: a lazy call grammar is not offered the reasoning, so a trigger written
+ * while the block is open arms nothing; after the block closes it arms as before. Without the
+ * gate the same trigger arms it inside the block. Drafts are offered the way committed tokens are.
+ * Returns whether each row of the request's next build is masked. */
+TEST(a_lazy_grammar_waits_for_the_reasoning_block_to_close) {
+    SimpleVocab v;
+    for (const char* p : { "a", "<call>", "x", "</call>", "<t>", "</t>" }) v.add(p);
+    v.add("<end>", /*eog=*/true);
+    HostChain ch(7, 1, 2, &v);
+    NEED_CHAIN(ch)
+    uint64_t id = 1;
+    auto masked = [&](bool gate, const std::vector<int32_t>& committed,
+                      std::vector<int32_t> drafts) {
+        SamplingParams sp = greedy_params();
+        sp.reasoning.close = 5;
+        sp.reasoning.starts_open = true;
+        sp.grammar = "root ::= \"<call>\" \"x\" \"</call>\"";
+        sp.grammar_lazy = true;
+        sp.grammar_triggers = { { 1, "<call>" } };
+        sp.grammar_after_reasoning = gate;
+        Request r = make_req(id++, { 0 }, sp);
+        std::string err;
+        CHECK_OK(ch.s.begin_request(r.id, r.sp, &err));
+        for (int32_t t : committed) {
+            CHECK_OK(ch.s.accept_token(r.id, t));
+            r.output.push_back(t);
+        }
+        r.n_draft = (int)drafts.size();
+        r.draft = drafts.empty() ? nullptr : drafts.data();
+        CHECK_OK(ch.s.build_step({ &r }));
+        int64_t n = 0;
+        const DeviceSampleParams* p = ch.s.staged_params(&n);
+        std::vector<bool> out;
+        for (int64_t k = 0; k < n; ++k) out.push_back((p[k].flags & RAD_SP_MASK) != 0);
+        ch.s.end_request(r.id);
+        return out;
+    };
+    using M = std::vector<bool>;
+    CHECK(masked(true, { 0, 1 }, {}) == (M{ false }));         /* quoted while thinking */
+    CHECK(masked(false, { 0, 1 }, {}) == (M{ true }));         /* ungated: armed, as before */
+    CHECK(masked(true, { 0, 5, 1 }, {}) == (M{ true }));       /* after the close: armed */
+    CHECK(masked(true, { 0 }, { 1, 2 }) == (M{ false, false, false }));
+    CHECK(masked(false, { 0 }, { 1, 2 }) == (M{ false, true, true }));
+    CHECK(masked(true, { 0 }, { 5, 1 }) == (M{ false, false, true }));
+}
+
+/* A grammar keeps the last word. The close is forced only where the grammar admits it; elsewhere
+ * the row follows the grammar, and the budget waits for a position the grammar allows. */
+TEST(a_thinking_budget_forces_the_close_only_where_the_grammar_admits_it) {
+    SimpleVocab v({ "a", "b", "c", "</t>" });
+    HostChain ch(4, 1, 0, &v);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.reasoning.close = 3;
+    sp.reasoning.starts_open = true;
+    sp.thinking_budget = 0;
+    std::vector<float> lg = { 9.0f, 0.0f, 0.0f, 0.0f };
+    std::vector<int32_t> tok;
+
+    sp.grammar = "root ::= (\"a\" | \"</t>\")+";
+    Request admits = make_req(1, { 1 }, sp);
+    CHECK_OK(ch.step({ &admits }, lg, &tok));
+    CHECK_EQ(tok[0], 3);
+
+    sp.grammar = "root ::= \"a\"+";
+    Request forbids = make_req(2, { 1 }, sp);
+    CHECK_OK(ch.step({ &forbids }, lg, &tok));
+    CHECK_EQ(tok[0], 0);
+}
+
+/* The count a budget is held against and the count usage reports are one definition. */
+TEST(reasoning_count_follows_the_parser_s_reading_of_the_block) {
+    ReasoningSpan s;
+    s.open = 4;
+    s.close = 5;
+    ReasoningCount c;
+    c.start(s);
+    for (int32_t t : { 4, 1, 1, 5, 1, 4, 1 }) c.push(s, t);
+    CHECK_EQ(c.tokens, (int64_t)4);        /* the opener, two body tokens, the close */
+    CHECK_EQ(c.body, (int64_t)2);
+    CHECK(!c.inside());
+
+    s.starts_open = true;
+    c.start(s);
+    for (int32_t t : { 1, 1, 1 }) c.push(s, t);
+    CHECK(c.inside());
+    CHECK_EQ(c.tokens, (int64_t)3);
+
+    s.starts_open = false;
+    c.start(s);
+    for (int32_t t : { 1, 4, 1 }) c.push(s, t);
+    CHECK_EQ(c.tokens, (int64_t)0);        /* a block opened mid-reply is not one */
+
+    /* A reply whose every message opens with a header (Inkling 2's <|message_model|>) writes it
+     * before the opener: passed over, not counted, and only ahead of the opener. */
+    s.frame = 9;
+    c.start(s);
+    for (int32_t t : { 9, 4, 1, 1, 5, 9, 1 }) c.push(s, t);
+    CHECK_EQ(c.tokens, (int64_t)4);
+    CHECK_EQ(c.body, (int64_t)2);
+    CHECK(!c.inside());
+    c.start(s);
+    for (int32_t t : { 9, 1, 4, 1 }) c.push(s, t);
+    CHECK_EQ(c.tokens, (int64_t)0);        /* a header then text: no block */
+    s.frame = -1;
+
+    c.start(ReasoningSpan{});
+    c.push(ReasoningSpan{}, 1);
+    CHECK_EQ(c.tokens, (int64_t)0);
+}
+
+/* ================================================================== the mask's width and owner */
+
+/* The mask is one bit a token, and its width is the one number the grammar backend, the
+ * sampler's staging buffer and the device kernel must agree on. A width short by one word leaves
+ * the top 32 tokens unmasked, admissible whatever the grammar says; one word long has the kernel
+ * read past the buffer. Neither shows up as an error. */
+TEST(the_mask_width_covers_the_whole_vocabulary_and_no_more) {
+    CHECK_EQ(grammar_mask_words(0), 0ll);
+    CHECK_EQ(grammar_mask_words(1), 1ll);
+    CHECK_EQ(grammar_mask_words(31), 1ll);
+    CHECK_EQ(grammar_mask_words(32), 1ll);
+    CHECK_EQ(grammar_mask_words(33), 2ll);
+    CHECK_EQ(grammar_mask_words(64), 2ll);
+    /* 151936 is a multiple of 32 and 248046 is not, the pair that separates a correct ceiling
+     * from a floor plus one. */
+    CHECK_EQ(grammar_mask_words(151936), 151936ll / 32);
+    CHECK_EQ(grammar_mask_words(248046), (248046ll + 31) / 32);
+    for (int64_t v = 1; v <= 200; ++v) {
+        const int64_t w = grammar_mask_words(v);
+        CHECK(w * 32 >= v);
+        CHECK((w - 1) * 32 < v);
+    }
+}
+
+/* What GBNF derives from a vocabulary (the decoded pieces, the trie, the compiled programs) is
+ * cached with the vocabulary itself. Keyed on the view's address instead, a view built in the
+ * storage of a destroyed one is served the old one's pieces: the grammar compiles, fill_mask
+ * succeeds, and the mask is over another vocabulary's tokens. The two vocabularies share no piece,
+ * so a stale entry cannot answer correctly by accident, and each is built in the same lambda frame
+ * so the second very likely lands on the first one's storage. */
+TEST(a_second_vocabulary_is_not_served_the_first_ones_decoding) {
+    auto ids_for = [](const char* a, const char* b, const char* c, const char* d,
+                      const char* grammar) {
+        SimpleVocab v;
+        v.add(a); v.add(b); v.add(c); v.add(d); v.add("", true);
+        std::unique_ptr<GbnfGrammar> g;
+        std::string err;
+        std::vector<int32_t> out;
+        if (GbnfGrammar::create(grammar, "root", &v, false, {}, {}, &g, &err) < 0) return out;
+        return admitted(*g, v.n_tokens());
+    };
+
+    const auto letters = ids_for("a", "b", "c", "ab", "root ::= [ab]+\n");
+    CHECK(letters == (std::vector<int32_t>{ 0, 1, 3 }));
+    const auto digits = ids_for("0", "1", "x", "01", "root ::= [01]+\n");
+    CHECK(digits == (std::vector<int32_t>{ 0, 1, 3 }));
+    /* And back, so the case fails whichever of the two a stale entry held. */
+    CHECK(ids_for("a", "b", "c", "ab", "root ::= [ab]+\n") == letters);
+    CHECK(ids_for("x", "1", "0", "10", "root ::= [01]+\n") == (std::vector<int32_t>{ 1, 2, 3 }));
+}
+
+/* Two vocabularies alive at once each get their own answers, in either order of first use: the
+ * case an address key got right and a content fingerprint would not. */
+TEST(two_live_vocabularies_each_get_their_own_mask) {
+    SimpleVocab a, b;
+    a.add("a"); a.add("b"); a.add("c"); a.add("", true);
+    b.add("0"); b.add("1"); b.add("x"); b.add("", true);
+
+    auto ga = make_grammar("root ::= [ab]+\n", a);
+    auto gb = make_grammar("root ::= [01]+\n", b);
+
+    CHECK(admitted(*gb, b.n_tokens()) == (std::vector<int32_t>{ 0, 1 }));
+    CHECK(admitted(*ga, a.n_tokens()) == (std::vector<int32_t>{ 0, 1 }));
+    CHECK_OK(ga->accept_token(0));
+    CHECK_OK(gb->accept_token(1));
+    CHECK(admitted(*ga, a.n_tokens()) == (std::vector<int32_t>{ 0, 1, 3 }));   /* and now eog */
+    CHECK(admitted(*gb, b.n_tokens()) == (std::vector<int32_t>{ 0, 1, 3 }));
+}
+
+/* The same grammar text against two vocabularies is two programs: a program holds its
+ * vocabulary's token sets, so sharing one across vocabularies would mask with the wrong ids. */
+TEST(one_grammar_text_compiles_to_a_program_per_vocabulary) {
+    SimpleVocab a, b;
+    a.add("a"); a.add("b"); a.add("", true);
+    b.add("b"); b.add("a"); b.add("", true);
+    auto ga  = make_grammar("root ::= \"a\"\n", a);
+    auto gb  = make_grammar("root ::= \"a\"\n", b);
+    auto ga2 = make_grammar("root ::= \"a\"\n", a);
+    CHECK(&ga->program() != &gb->program());
+    CHECK(&ga->program() == &ga2->program());
+    CHECK(admitted(*ga, a.n_tokens()) == (std::vector<int32_t>{ 0 }));
+    CHECK(admitted(*gb, b.n_tokens()) == (std::vector<int32_t>{ 1 }));
+}
+
+/* ================================================================== GBNF error text */
+
+/* A parse error quotes at most 40 bytes of the grammar, cut on a character boundary. The message
+ * goes into a JSON error body; a cut through a multi-byte character makes it invalid UTF-8, which
+ * the strict JSON encoder refuses, turning a 400 into a 500. */
+TEST(a_gbnf_parse_error_quotes_a_short_well_formed_excerpt) {
+    SimpleVocab v = tiny_vocab();
+    std::unique_ptr<GbnfGrammar> g;
+    std::string err;
+    CHECK_EQ(GbnfGrammar::create("root ::= \"a\" ) " + std::string(1 << 20, 'x'), "root", &v,
+                                 false, {}, {}, &g, &err), RAD_E_FORMAT);
+    CHECK(err.size() < 120);
+    CHECK(err.size() >= 3 && err.compare(err.size() - 3, 3, "...") == 0);
+
+    std::string cjk;
+    for (int i = 0; i < 20; ++i) cjk += "\xe6\x97\xa5\xe6\x9c\xac";   /* 日本, 3 bytes each */
+    /* The excerpt starts at ')': ") " then 38 bytes, which end inside the 13th character. */
+    err.clear();
+    CHECK_EQ(GbnfGrammar::create("root ::= \"a\" ) " + cjk, "root", &v, false, {}, {}, &g, &err),
+             RAD_E_FORMAT);
+    CHECK(!err.empty());
+    CHECK_EQ(utf8_valid_prefix(err), err.size());
+    CHECK(err.find(") \xe6\x97\xa5") != std::string::npos);
+}
+
+/* ================================================================== lazy grammars */
+
+/* A lazy grammar constrains nothing until a trigger fires, so one with no trigger would leave the
+ * whole reply unconstrained with nothing to say so. Refused at compile and at admission. */
+TEST(a_lazy_grammar_without_a_trigger_is_refused) {
+    SimpleVocab v({ "a", "b", "<call>" });
+    std::unique_ptr<GbnfGrammar> g;
+    std::string err;
+    CHECK_EQ(GbnfGrammar::create("root ::= \"a\"", "root", &v, true, {}, {}, &g, &err),
+             RAD_E_INVAL);
+    CHECK(err.find("trigger") != std::string::npos);
+    CHECK_OK(GbnfGrammar::create("root ::= \"a\"", "root", &v, true, {}, { 2 }, &g, &err));
+    CHECK_OK(GbnfGrammar::create("root ::= \"a\"", "root", &v, false, {}, {}, &g, &err));
+
+    HostChain ch(3, 1, 0, &v);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.grammar = "root ::= \"<call>\" \"a\"";
+    sp.grammar_lazy = true;
+    std::string why;
+    CHECK_EQ(ch.s.check_request(sp, &why), RAD_E_INVAL);
+    CHECK(why.find("trigger") != std::string::npos);
+    /* A trigger whose value is empty is skipped, so it does not count. */
+    sp.grammar_triggers = { { 1, "" } };
+    CHECK_EQ(ch.s.check_request(sp, &why), RAD_E_INVAL);
+    sp.grammar_triggers = { { 1, "<call>" } };
+    CHECK_OK(ch.s.check_request(sp, &why));
+    sp.grammar_lazy = false;
+    sp.grammar_triggers.clear();
+    CHECK_OK(ch.s.check_request(sp, &why));
+}
+
+/* A template's eager grammar describes the whole assistant turn, generation prompt included, but
+ * that prompt is already in the context: the sampler replays it into the grammar, or the mask
+ * would make the model write it again. A lazy grammar starts at its trigger and must not replay
+ * it; a prompt the grammar refuses fails the request rather than mask from a wrong state. */
+TEST(an_eager_grammar_replays_the_generation_prompt_and_a_lazy_one_does_not) {
+    SimpleVocab v({ "<p>", "a", "b" });
+    HostChain ch(3, 1, 0, &v);
+    NEED_CHAIN(ch)
+    const std::vector<float> lg = { 5.0f, 1.0f, 0.0f };      /* "<p>" first, then "a" */
+    std::vector<int32_t> tok;
+
+    SamplingParams sp = greedy_params();
+    sp.grammar = "root ::= \"<p>\" \"a\"+";
+    sp.grammar_prefix = "<p>";
+    Request eager = make_req(1, { 2 }, sp);
+    CHECK_OK(ch.step({ &eager }, lg, &tok));
+    CHECK_EQ(tok[0], 1);
+
+    sp.grammar_lazy = true;
+    sp.grammar_triggers = { { 1, "<p>" } };
+    Request lazy = make_req(2, { 2 }, sp);
+    CHECK_OK(ch.step({ &lazy }, lg, &tok));
+    CHECK_EQ(tok[0], 0);
+    int64_t n = 0;
+    CHECK_EQ(ch.s.staged_params(&n)[0].flags & RAD_SP_MASK, 0);
+
+    SamplingParams bad = greedy_params();
+    bad.grammar = "root ::= \"<p>\" \"a\"+";
+    bad.grammar_prefix = "<q>";
+    std::string err;
+    CHECK(ch.s.begin_request(3, bad, &err) < 0);
+    CHECK(err.find("generation prompt") != std::string::npos);
+    CHECK(!ch.s.has_request(3));
+}
+
+/* ================================================================== the chain against host_ref */
+
+namespace {
+
+/* splitmix64 as a stream, for the randomised cases. */
+struct Mix {
+    uint64_t s;
+    explicit Mix(uint64_t seed) : s(seed) {}
+    uint64_t next() { return rad_sample_splitmix64(s += 0x9E3779B97F4A7C15ull); }
+    double unit() { return (double)(next() >> 11) * (1.0 / 9007199254740992.0); }
+    int below(int n) { return (int)(next() % (uint64_t)n); }
+    bool chance(int pct) { return below(100) < pct; }
+    float in(double lo, double hi) { return (float)(lo + (hi - lo) * unit()); }
+};
+
+std::vector<double> probs_of(const CandidateSet& s) {
+    double mx = -INFINITY;
+    for (const auto& e : s.c) mx = std::max(mx, (double)e.logit);
+    std::vector<double> p;
+    double z = 0.0;
+    for (const auto& e : s.c) {
+        p.push_back(std::exp((double)e.logit - mx));
+        z += p.back();
+    }
+    for (double& x : p) x /= z;
+    return p;
+}
+
+/* How close the row's outcome comes to a rounding decision: the smallest distance, over every cut
+ * and the draw, between a compared quantity and its threshold, and between two candidates that
+ * differ by less than rounding. Where it is tiny two correct implementations that sum in
+ * different orders may disagree, so such a row proves nothing either way. Recomputed in double
+ * from host_ref's stages, in the order host_sample runs them. */
+double rounding_margin(const std::vector<float>& lg, const SamplingParams& sp,
+                       const HostRefInput& in) {
+    CandidateSet s;
+    s.from_logits(lg.data(), (int64_t)lg.size());
+    host_penalties(s, in.history, in.n_history, sp.penalty_last_n, sp.rep_penalty,
+                   sp.freq_penalty, sp.pres_penalty);
+    if (sp.dry_multiplier > 0.0f) {
+        DryParams dp;
+        dp.multiplier = sp.dry_multiplier;
+        dp.base = sp.dry_base;
+        dp.allowed_length = sp.dry_allowed_length;
+        dp.penalty_last_n = sp.dry_penalty_last_n;
+        host_dry(s, in.history, in.n_history, in.total_context, dp,
+                 in.dry_breakers ? *in.dry_breakers : DryBreakers{});
+    }
+    double m = INFINITY;
+    auto near_ties = [&](const CandidateSet& c) {
+        CandidateSet t = c;
+        t.sorted = false;
+        t.sort_desc();
+        for (size_t i = 0; i + 1 < t.c.size(); ++i) {
+            const double d = (double)t.c[i].logit - (double)t.c[i + 1].logit;
+            if (d > 0.0) m = std::min(m, d);
+        }
+    };
+    if (sp.greedy()) {
+        near_ties(s);
+        return m;
+    }
+    if (!sp.temp_last) host_temp(s, sp.temp);
+    const int64_t width = in.max_candidates > 0 ? in.max_candidates : (int64_t)s.c.size();
+    host_top_k(s, (int32_t)(sp.top_k > 0 ? std::min<int64_t>(sp.top_k, width) : width));
+    near_ties(s);
+    if (sp.top_p < 1.0f) {
+        s.sort_desc();
+        double cum = 0.0;
+        for (double x : probs_of(s)) { cum += x; m = std::min(m, std::fabs(cum - sp.top_p)); }
+    }
+    host_top_p(s, sp.top_p, 1);
+    if (sp.min_p > 0.0f) {
+        double mx = -INFINITY;
+        for (const auto& e : s.c) mx = std::max(mx, (double)e.logit);
+        for (const auto& e : s.c)
+            m = std::min(m, std::fabs(std::exp((double)e.logit - mx) - sp.min_p));
+    }
+    host_min_p(s, sp.min_p, 1);
+    if (sp.typical_p < 1.0f) {
+        const std::vector<double> p = probs_of(s);
+        double h = 0.0;
+        for (double x : p) if (x > 0.0) h -= x * std::log(x);
+        std::vector<double> d;
+        for (double x : p) d.push_back(x > 0.0 ? std::fabs(-std::log(x) - h) : INFINITY);
+        for (size_t i = 0; i < d.size(); ++i) {
+            double mass = 0.0;
+            for (size_t j = 0; j < d.size(); ++j) {
+                if (d[j] <= d[i]) mass += p[j];
+                if (d[j] != d[i]) m = std::min(m, std::fabs(d[j] - d[i]));
+            }
+            m = std::min(m, std::fabs(mass - sp.typical_p));
+        }
+    }
+    host_typical(s, sp.typical_p, 1);
+    if (sp.xtc_probability > 0.0f && sp.xtc_threshold > 0.0f &&
+        rng_uniform(sp.seed, in.pos, RAD_RNG_XTC) < sp.xtc_probability)
+        for (double x : probs_of(s)) m = std::min(m, std::fabs(x - sp.xtc_threshold));
+    host_xtc(s, sp.xtc_probability, sp.xtc_threshold, 1, sp.seed, in.pos);
+    if (sp.temp_last) host_temp(s, sp.temp);
+    s.sorted = false;
+    s.sort_desc();
+    const double u = rng_uniform(sp.seed, in.pos, RAD_RNG_PICK);
+    double cum = 0.0;
+    for (double x : probs_of(s)) { cum += x; m = std::min(m, std::fabs(cum - u)); }
+    return m;
+}
+
+/* A random request: each stage on or off at random, values across their ranges, including the
+ * boundary values the chain reads specially (top_k 0, xtc_threshold 0, temperature 0). */
+SamplingParams random_params(Mix& r) {
+    SamplingParams sp;
+    static const float temps[] = { 0.0f, 0.3f, 0.7f, 1.0f, 1.6f };
+    sp.temp = temps[r.below(5)];
+    sp.top_k = r.chance(40) ? 0 : 1 + r.below(24);
+    sp.top_p = r.chance(50) ? 1.0f : r.in(0.05, 1.0);
+    sp.min_p = r.chance(60) ? 0.0f : r.in(0.0, 0.5);
+    sp.typical_p = r.chance(50) ? 1.0f : r.in(0.05, 1.0);
+    if (r.chance(50)) {
+        sp.rep_penalty = r.in(0.5, 2.0);
+        sp.freq_penalty = r.in(-1.0, 1.0);
+        sp.pres_penalty = r.in(-1.0, 1.0);
+    }
+    static const int windows[] = { -1, 0, 4, 16, 64 };
+    sp.penalty_last_n = windows[r.below(5)];
+    if (r.chance(50)) {
+        static const float mults[] = { 0.5f, 0.8f, 1.0f, 1.25f };
+        static const float bases[] = { 1.0f, 1.5f, 1.75f, 2.5f };
+        static const int dwin[] = { -1, 0, 8, 32 };
+        sp.dry_multiplier = mults[r.below(4)];
+        sp.dry_base = bases[r.below(4)];
+        sp.dry_allowed_length = 1 + r.below(3);
+        sp.dry_penalty_last_n = dwin[r.below(4)];
+        if (r.chance(50)) sp.dry_seq_breakers = { "\n" };
+    }
+    if (r.chance(40)) {
+        sp.xtc_probability = r.in(0.2, 1.0);
+        sp.xtc_threshold = r.chance(25) ? 0.0f : r.in(0.01, 0.5);
+    }
+    sp.temp_last = r.chance(30);
+    sp.seed = r.next();
+    return sp;
+}
+
+/* A history that repeats itself, so DRY and the penalties have something to find. */
+std::vector<int32_t> random_history(Mix& r, int n_vocab, int len) {
+    std::vector<int32_t> motif;
+    for (int i = 0, n = 2 + r.below(4); i < n; ++i) motif.push_back(r.below(n_vocab));
+    std::vector<int32_t> h;
+    while ((int)h.size() < len) {
+        if (r.chance(60)) h.insert(h.end(), motif.begin(), motif.end());
+        else h.push_back(r.below(n_vocab));
+    }
+    h.resize((size_t)len);
+    return h;
+}
+
+}  /* namespace */
+
+/* The chain that runs (Sampler staging libref's ops) and the host reference draw the same token
+ * for every request shape: every stage on or off, its values across their ranges, histories with
+ * repeats and a DRY breaker, flat and tied logits, temperature first and last. Each formulation
+ * is independent, so a wrong stage in either (a penalty's sign, DRY's window, a cut's threshold,
+ * XTC's coin, where temperature runs) shows as a disagreement. Rows whose outcome turns on a
+ * rounding (rounding_margin) are skipped and counted. */
+TEST(the_chain_matches_the_host_reference_on_random_rows) {
+    constexpr int kVocab = 24, kSeqs = 16, kSteps = 40;
+    SimpleVocab v;
+    for (int i = 0; i < kVocab - 1; ++i) v.add(std::string(1, (char)('a' + i)));
+    const int32_t nl = v.add("\n");
+    DryBreakers brk;
+    REQUIRE(dry_prepare_breakers(v, { "\n" }, &brk) >= 0);
+    REQUIRE(brk.is_single(nl));
+
+    HostChain ch(kVocab, kSeqs, 0, &v, /*max_candidates*/ 32);
+    NEED_CHAIN(ch)
+    const uint64_t seed = 0x5eed0001;
+    Mix r(seed);
+    int compared = 0, skipped = 0, typical_rows = 0, xtc_off_rows = 0, dry_rows = 0;
+    uint64_t next_id = 1;
+    for (int step = 0; step < kSteps; ++step) {
+        std::vector<Request> rq(kSeqs);
+        std::vector<Request*> ptr;
+        std::vector<float> lg((size_t)kSeqs * kVocab);
+        for (int i = 0; i < kSeqs; ++i) {
+            const SamplingParams sp = random_params(r);
+            rq[(size_t)i] = make_req(next_id++, random_history(r, kVocab, r.below(40)), sp);
+            rq[(size_t)i].output = random_history(r, kVocab, r.below(30));
+            ptr.push_back(&rq[(size_t)i]);
+            const bool tied = r.chance(50);
+            for (int t = 0; t < kVocab; ++t)
+                lg[(size_t)i * kVocab + t] = tied ? (float)(r.below(25) - 12) * 0.25f
+                                                  : r.in(-4.0, 4.0);
+        }
+        std::vector<int32_t> tok;
+        REQUIRE(ch.step(ptr, lg, &tok) >= 0);
+        for (int i = 0; i < kSeqs; ++i) {
+            const Request& q = rq[(size_t)i];
+            /* The history the chain staged: prompt then output, its last max_hist (64) tokens. */
+            std::vector<int32_t> hist = q.prompt;
+            hist.insert(hist.end(), q.output.begin(), q.output.end());
+            if (hist.size() > 64) hist.erase(hist.begin(), hist.end() - 64);
+            HostRefInput in;
+            in.history = hist.data();
+            in.n_history = (int64_t)hist.size();
+            in.pos = q.output.size();
+            in.dry_breakers = q.sp.dry_seq_breakers.empty() ? nullptr : &brk;
+            in.max_candidates = 32;
+            const std::vector<float> row(lg.begin() + (ptrdiff_t)i * kVocab,
+                                         lg.begin() + (ptrdiff_t)(i + 1) * kVocab);
+            if (rounding_margin(row, q.sp, in) < 1e-5) { ++skipped; continue; }
+            ++compared;
+            typical_rows += q.sp.typical_p < 1.0f && !q.sp.greedy();
+            xtc_off_rows += q.sp.xtc_probability > 0.0f && q.sp.xtc_threshold == 0.0f;
+            dry_rows += q.sp.dry_multiplier > 0.0f;
+            const int32_t want = host_sample(row.data(), kVocab, q.sp, in);
+            if (tok[(size_t)i] != want) {
+                CHECK_EQ(tok[(size_t)i], want);
+                std::fprintf(stderr, "    seed %llx step %d row %d: temp %g top_k %d top_p %g "
+                             "min_p %g typical %g rep %g/%g/%g last_n %d dry %g/%g/%d/%d brk %d "
+                             "xtc %g/%g temp_last %d\n", (unsigned long long)seed, step, i,
+                             q.sp.temp, q.sp.top_k, q.sp.top_p, q.sp.min_p, q.sp.typical_p,
+                             q.sp.rep_penalty, q.sp.freq_penalty, q.sp.pres_penalty,
+                             q.sp.penalty_last_n, q.sp.dry_multiplier, q.sp.dry_base,
+                             q.sp.dry_allowed_length, q.sp.dry_penalty_last_n,
+                             (int)!q.sp.dry_seq_breakers.empty(), q.sp.xtc_probability,
+                             q.sp.xtc_threshold, (int)q.sp.temp_last);
+            }
+        }
+        for (const Request& q : rq) ch.s.end_request(q.id);
+    }
+    std::fprintf(stderr, "    %d rows compared, %d skipped at a rounding boundary\n", compared,
+                 skipped);
+    CHECK(compared >= kSteps * kSeqs * 9 / 10);
+    CHECK(typical_rows > 40);
+    CHECK(xtc_off_rows > 10);
+    CHECK(dry_rows > 100);
+}
+
+/* top_k 0 is the candidate width, not the whole vocabulary: every chain row runs top-k at
+ * max_candidates, so on flat logits a 32-token vocabulary with 8 candidates never draws past the
+ * 8 lowest ids. host_ref given the same width draws the same token at every position, and the
+ * whole vocabulary would not. */
+TEST(top_k_zero_samples_the_candidate_width) {
+    HostChain ch(32, 1, 0, nullptr, /*max_candidates*/ 8);
+    NEED_CHAIN(ch)
+    const std::vector<float> lg(32, 0.0f);
+    int agree = 0, past_width = 0, whole_past = 0;
+    for (uint64_t pos = 0; pos < 200; ++pos) {
+        SamplingParams sp;
+        sp.temp = 2.0f;
+        sp.top_k = 0;
+        sp.seed = 99;
+        Request a = make_req(5000 + pos, {}, sp);
+        a.output.assign(pos, 0);
+        std::vector<int32_t> tok;
+        REQUIRE(ch.step({ &a }, lg, &tok) >= 0);
+        ch.s.end_request(a.id);
+        past_width += tok[0] >= 8;
+        HostRefInput in;
+        in.pos = pos;
+        in.max_candidates = 8;
+        agree += tok[0] == host_sample(lg.data(), 32, sp, in);
+        in.max_candidates = 0;
+        whole_past += host_sample(lg.data(), 32, sp, in) >= 8;
+    }
+    CHECK_EQ(past_width, 0);
+    CHECK_EQ(agree, 200);
+    CHECK(whole_past > 100);
+
+    std::string why;
+    SamplingParams wide;
+    wide.top_k = 9;
+    CHECK_EQ(ch.s.check_request(wide, &why), RAD_E_INVAL);
+    CHECK(why.find("candidate width of 8") != std::string::npos);
+}
+
+/* ================================================================== speculation */
+
+namespace {
+
+/* A deterministic toy model: the logits after a prefix are a hash of it. A speculative run and a
+ * token-at-a-time run see the same distribution at the same prefix, as the engine's verify and
+ * decode passes do when they compute the same logits. */
+std::vector<float> toy_logits(const std::vector<int32_t>& prefix, int64_t nv) {
+    uint64_t h = 0x243F6A8885A308D3ull;
+    for (int32_t t : prefix) h = rad_sample_splitmix64(h ^ (uint64_t)(t + 1));
+    std::vector<float> lg((size_t)nv);
+    for (int64_t i = 0; i < nv; ++i) {
+        h = rad_sample_splitmix64(h);
+        lg[(size_t)i] = (float)((int64_t)(h >> 40) % 2001 - 1000) / 400.0f;
+    }
+    return lg;
+}
+
+/* Sixteen pieces: letters, a separator, a newline (a DRY breaker), a multi-letter piece and a
+ * reasoning block's markers. */
+SimpleVocab toy_vocab() {
+    return SimpleVocab({ "a", "b", "c", "x", "y", " ", "\n", "ab", "d", "e", "f", "g", "h", "i",
+                         "<t>", "</t>" });
+}
+
+/* Eight requests that between them use every stage the step path stages per position: penalties,
+ * DRY with a breaker, XTC, min-p, top-p, typical, temperature last, a grammar and a thinking
+ * budget, plus one greedy. */
+std::vector<SamplingParams> toy_params() {
+    std::vector<SamplingParams> v(8);
+    v[0].temp = 0.9f; v[0].top_p = 0.9f;
+    v[1].temp = 0.7f; v[1].rep_penalty = 1.3f; v[1].freq_penalty = 0.2f; v[1].pres_penalty = 0.1f;
+    v[1].penalty_last_n = 16;
+    v[2].temp = 1.0f; v[2].dry_multiplier = 0.8f; v[2].dry_allowed_length = 2;
+    v[2].dry_seq_breakers = { "\n" };
+    v[3].temp = 1.2f; v[3].xtc_probability = 0.5f; v[3].xtc_threshold = 0.1f; v[3].min_p = 0.05f;
+    v[4].temp = 0.8f; v[4].temp_last = true; v[4].top_k = 6; v[4].typical_p = 0.9f;
+    v[5].temp = 0.9f; v[5].grammar = "root ::= (\"x\" [abc]+ \"y\" \" \"?)+";
+    v[6].temp = 1.0f; v[6].reasoning.open = 14; v[6].reasoning.close = 15;
+    v[6].reasoning.starts_open = true; v[6].thinking_budget = 5;
+    v[7].temp = 0.0f; v[7].rep_penalty = 1.5f;
+    for (size_t i = 0; i < v.size(); ++i) v[i].seed = 1000 + i;
+    return v;
+}
+
+}  /* namespace */
+
+/* Speculation emits exactly the tokens a token-at-a-time run emits, at any temperature, given the
+ * same logits: each verified position draws at its own output position (n_out + k), against the
+ * drafts before it in the penalty and DRY history, under the grammar state and thinking budget
+ * after them. A regression in any of these changes sampled text only when speculation is on. Drafts
+ * mix the reference continuation, so some are accepted, with random tokens, so some are not. */
+TEST(speculation_emits_the_tokens_a_token_at_a_time_run_emits) {
+    constexpr int kLen = 48, kSpec = 3;
+    const SimpleVocab v = toy_vocab();
+    const int64_t nv = v.n_tokens();
+    HostChain ch(nv, 8, kSpec, &v, 16);
+    NEED_CHAIN(ch)
+    const std::vector<SamplingParams> params = toy_params();
+    const std::vector<int32_t> prompt = { 5, 1, 2, 13 };
+
+    std::vector<Request> ref(8);
+    for (size_t i = 0; i < 8; ++i) ref[i] = make_req(1 + i, prompt, params[i]);
+    for (int t = 0; t < kLen; ++t) {
+        std::vector<Request*> ptr;
+        std::vector<float> lg;
+        for (Request& q : ref) {
+            ptr.push_back(&q);
+            std::vector<int32_t> pre = q.prompt;
+            pre.insert(pre.end(), q.output.begin(), q.output.end());
+            const auto row = toy_logits(pre, nv);
+            lg.insert(lg.end(), row.begin(), row.end());
+        }
+        std::vector<int32_t> tok;
+        REQUIRE(ch.step(ptr, lg, &tok) >= 0);
+        REQUIRE(ch.s.take_failed().empty());
+        for (size_t i = 0; i < 8; ++i) {
+            REQUIRE(ch.s.accept_token(ref[i].id, tok[i]) >= 0);
+            ref[i].output.push_back(tok[i]);
+        }
+    }
+
+    std::vector<Request> spec(8);
+    std::vector<std::vector<int32_t>> drafts(8, std::vector<int32_t>(kSpec));
+    for (size_t i = 0; i < 8; ++i) spec[i] = make_req(101 + i, prompt, params[i]);
+    Mix r(77);
+    int accepted = 0, steps = 0;
+    auto done = [&] {
+        for (const Request& q : spec) if ((int)q.output.size() < kLen) return false;
+        return true;
+    };
+    while (!done() && steps < 200) {
+        ++steps;
+        std::vector<Request*> ptr;
+        std::vector<float> lg;
+        for (size_t i = 0; i < 8; ++i) {
+            Request& q = spec[i];
+            for (int k = 0; k < kSpec; ++k) {
+                const size_t at = q.output.size() + (size_t)k;
+                drafts[i][(size_t)k] = r.chance(75) && at < ref[i].output.size()
+                                           ? ref[i].output[at] : r.below((int)nv);
+            }
+            q.n_draft = kSpec;
+            q.draft = drafts[i].data();
+            ptr.push_back(&q);
+            std::vector<int32_t> pre = q.prompt;
+            pre.insert(pre.end(), q.output.begin(), q.output.end());
+            for (int k = 0; k <= kSpec; ++k) {
+                if (k > 0) pre.push_back(drafts[i][(size_t)k - 1]);
+                const auto row = toy_logits(pre, nv);
+                lg.insert(lg.end(), row.begin(), row.end());
+            }
+        }
+        std::vector<int32_t> tok;
+        REQUIRE(ch.step(ptr, lg, &tok) >= 0);
+        REQUIRE(ch.s.take_failed().empty());
+        for (size_t i = 0; i < 8; ++i) {
+            int32_t out[kSpec + 1];
+            int32_t n_acc = 0;
+            REQUIRE(accept_greedy(drafts[i].data(), kSpec, &tok[i * (kSpec + 1)], out, &n_acc) >= 0);
+            accepted += n_acc;
+            for (int k = 0; k <= n_acc; ++k) {
+                REQUIRE(ch.s.accept_token(spec[i].id, out[k]) >= 0);
+                spec[i].output.push_back(out[k]);
+            }
+        }
+    }
+    for (size_t i = 0; i < 8; ++i) {
+        REQUIRE(spec[i].output.size() >= (size_t)kLen);
+        const std::vector<int32_t> head(spec[i].output.begin(), spec[i].output.begin() + kLen);
+        if (head != ref[i].output) {
+            int at = 0;
+            while (head[(size_t)at] == ref[i].output[(size_t)at]) ++at;
+            std::fprintf(stderr, "    request %zu diverges at token %d\n", i, at);
+        }
+        CHECK(head == ref[i].output);
+    }
+    /* The drafts were accepted often enough for the windows to matter. */
+    CHECK(accepted > 150);
+    std::fprintf(stderr, "    %d steps, %d drafts accepted\n", steps, accepted);
+}
+
+/* A grammar over a speculative window. Greedy rows; each row's logits favour a token the grammar
+ * forbids there, so the output shows which mask applied. Position k is masked against the state
+ * after drafts 0..k-1; masking stops at a refused draft, without failing the request, since
+ * verification rejects there; and the window is rewound afterwards. */
+TEST(a_grammar_masks_each_draft_position_against_the_drafts_before_it) {
+    SimpleVocab v({ "a", "b", "c", "x", "<call>", "z" });
+    HostChain ch(6, 1, 3, &v);
+    NEED_CHAIN(ch)
+    auto favour = [](std::initializer_list<int> best) {
+        std::vector<float> lg;
+        for (int b : best) {
+            std::vector<float> row(6, 0.0f);
+            row[(size_t)b] = 5.0f;
+            lg.insert(lg.end(), row.begin(), row.end());
+        }
+        return lg;
+    };
+    std::vector<int32_t> tok;
+    int64_t n = 0;
+
+    SamplingParams sp = greedy_params();
+    sp.grammar = "root ::= \"a\" \"b\" \"c\"";
+    Request a = make_req(1, { 5 }, sp);
+    const int32_t da[3] = { 0, 1, 3 };                 /* a, b, then x: refused */
+    a.n_draft = 3;
+    a.draft = da;
+    CHECK_OK(ch.step({ &a }, favour({ 1, 0, 0, 0 }), &tok));
+    CHECK(tok == (std::vector<int32_t>{ 0, 1, 2, 0 }));
+    const DeviceSampleParams* p = ch.s.staged_params(&n);
+    CHECK((p[2].flags & RAD_SP_MASK) != 0);
+    CHECK_EQ(p[3].flags & RAD_SP_MASK, 0);
+    CHECK(ch.s.take_failed().empty());
+    CHECK(ch.s.allows_speculation(1));
+    /* Rewound: the grammar accepts the sequence from its start. */
+    CHECK_OK(ch.s.accept_token(1, 0));
+    CHECK_OK(ch.s.accept_token(1, 1));
+    CHECK_OK(ch.s.accept_token(1, 2));
+
+    /* A lazy grammar whose trigger is a draft: the first position is free, the ones after it
+     * constrained, so a call that starts mid-window is masked from its first token on. */
+    SamplingParams lz = greedy_params();
+    lz.grammar = "root ::= \"<call>\" \"a\" \"b\"";
+    lz.grammar_lazy = true;
+    lz.grammar_triggers = { { 1, "<call>" } };
+    Request b = make_req(2, { 5 }, lz);
+    const int32_t db[3] = { 4, 0, 5 };                 /* <call>, a, then z: refused */
+    b.n_draft = 3;
+    b.draft = db;
+    CHECK_OK(ch.step({ &b }, favour({ 5, 5, 5, 5 }), &tok));
+    CHECK(tok == (std::vector<int32_t>{ 5, 0, 1, 5 }));
+    p = ch.s.staged_params(&n);
+    CHECK_EQ(p[0].flags & RAD_SP_MASK, 0);
+    CHECK((p[1].flags & RAD_SP_MASK) != 0);
+    CHECK_EQ(p[3].flags & RAD_SP_MASK, 0);
+}
+
+/* The same over a tree (rad_drafter_tree): row k is masked against the state after its own
+ * ancestors, not after drafts 0..k-1, a refused path kills that row only, and the grammar's request
+ * still speculates. The tree: a, then b and c both after a, then x after c. */
+TEST(a_grammar_masks_each_tree_row_against_its_ancestors) {
+    SimpleVocab v({ "a", "b", "c", "x", "<call>", "z" });
+    HostChain ch(6, 1, 4, &v);
+    NEED_CHAIN(ch)
+    auto row = [](std::initializer_list<std::pair<int, float>> hot) {
+        std::vector<float> r(6, 0.0f);
+        for (auto [t, x] : hot) r[(size_t)t] = x;
+        return r;
+    };
+    std::vector<float> lg;
+    for (const auto& r : { row({ { 1, 5.0f } }),                  /* root: only a */
+                           row({ { 3, 5.0f }, { 2, 1.0f } }),     /* after a: b or c */
+                           row({ { 0, 5.0f } }),                  /* after a b: only x */
+                           row({ { 1, 5.0f } }),                  /* after a c: only x */
+                           row({ { 5, 5.0f } }) })                /* after a c x: nothing */
+        lg.insert(lg.end(), r.begin(), r.end());
+
+    SamplingParams sp = greedy_params();
+    sp.grammar = "root ::= \"a\" ( \"b\" | \"c\" ) \"x\"";
+    Request a = make_req(1, { 5 }, sp);
+    const int32_t da[4] = { 0, 1, 2, 3 };
+    const int32_t pa[4] = { 0, 1, 1, 3 };
+    a.n_draft = 4;
+    a.draft = da;
+    a.draft_parent = pa;
+    CHECK(ch.s.allows_speculation(1));
+    std::vector<int32_t> tok;
+    int64_t n = 0;
+    CHECK_OK(ch.step({ &a }, lg, &tok));
+    /* Row 2 (a b) and row 3 (a c) take the same mask though a chain would have walked b then c;
+     * row 4's path is complete, so it stays unmasked without failing the request. */
+    CHECK(tok == (std::vector<int32_t>{ 0, 2, 3, 3, 5 }));
+    const DeviceSampleParams* p = ch.s.staged_params(&n);
+    for (int k = 0; k < 4; ++k) CHECK((p[k].flags & RAD_SP_MASK) != 0);
+    CHECK_EQ(p[4].flags & RAD_SP_MASK, 0);
+    CHECK(ch.s.take_failed().empty());
+    /* Rolled back: the grammar accepts a path from its start. */
+    CHECK_OK(ch.s.accept_token(1, 0));
+    CHECK_OK(ch.s.accept_token(1, 2));
+    CHECK_OK(ch.s.accept_token(1, 3));
+}
+
+/* accept_tree walks from the bonus token to the lowest-numbered child that is the target's pick at
+ * its parent, as long as one is; the emitted tokens are the target's picks along that path. A
+ * chain-shaped tree (or no parents) accepts what accept_greedy does. */
+TEST(accept_tree_follows_the_lowest_child_the_target_agrees_with) {
+    /* node 1: 7 (under 0), node 2: 8 (under 0), node 3: 9 (under 2), node 4: 9 (under 1),
+     * node 5: 4 (under 3) */
+    const int32_t draft[5]  = { 7, 8, 9, 9, 4 };
+    const int32_t parent[5] = { 0, 0, 2, 1, 3 };
+    int32_t out[6] = {}, path[5] = {}, n = -1;
+    /* The target picks 8 at the bonus, 9 at node 2, 4 at node 3, 6 at node 5. */
+    const int32_t t1[6] = { 8, 1, 9, 4, 1, 6 };
+    CHECK_OK(accept_tree(draft, parent, 5, t1, out, path, &n));
+    CHECK_EQ(n, 3);
+    CHECK((std::vector<int32_t>(path, path + 3) == std::vector<int32_t>{ 2, 3, 5 }));
+    CHECK((std::vector<int32_t>(out, out + 4) == std::vector<int32_t>{ 8, 9, 4, 6 }));
+    /* Both children of the bonus carry the target's pick: the lower-numbered one is taken. */
+    const int32_t d2[3] = { 5, 5, 6 };
+    const int32_t p2[3] = { 0, 0, 2 };
+    const int32_t t2[4] = { 5, 3, 6, 2 };
+    CHECK_OK(accept_tree(d2, p2, 3, t2, out, path, &n));
+    CHECK_EQ(n, 1);
+    CHECK_EQ(path[0], 1);
+    CHECK((std::vector<int32_t>(out, out + 2) == std::vector<int32_t>{ 5, 3 }));
+    /* No child agrees: only the bonus token's pick is emitted. */
+    const int32_t t3[6] = { 1, 1, 1, 1, 1, 1 };
+    CHECK_OK(accept_tree(draft, parent, 5, t3, out, path, &n));
+    CHECK_EQ(n, 0);
+    CHECK_EQ(out[0], 1);
+    /* A chain, with or without parents, is accept_greedy. */
+    const int32_t dc[3] = { 4, 5, 6 };
+    const int32_t pc[3] = { 0, 1, 2 };
+    const int32_t tc[4] = { 4, 5, 9, 1 };
+    int32_t og[4] = {}, ng = -1;
+    CHECK_OK(accept_greedy(dc, 3, tc, og, &ng));
+    for (const int32_t* pp : { pc, (const int32_t*)nullptr }) {
+        CHECK_OK(accept_tree(dc, pp, 3, tc, out, path, &n));
+        CHECK_EQ(n, ng);
+        CHECK((std::vector<int32_t>(out, out + n + 1) == std::vector<int32_t>(og, og + ng + 1)));
+    }
+}
+
+/* A grammar that admits nothing (complete, and no end-of-generation token in the vocabulary)
+ * fails its request, not the step: the step returns success, the request is reported once, and
+ * the next take is empty. */
+TEST(a_dead_grammar_fails_its_request_once_and_not_the_step) {
+    SimpleVocab v({ "a", "b" });
+    HostChain ch(2, 1, 0, &v);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.grammar = "root ::= \"a\"";
+    Request a = make_req(9, { 1 }, sp);
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &a }, { 0.0f, 5.0f }, &tok));
+    CHECK_EQ(tok[0], 0);
+    CHECK_OK(ch.s.accept_token(9, 0));
+    a.output.push_back(0);
+    CHECK_OK(ch.step({ &a }, { 0.0f, 5.0f }, &tok));
+    CHECK(ch.s.take_failed() == (std::vector<uint64_t>{ 9 }));
+    CHECK(ch.s.take_failed().empty());
+}
+
+/* ================================================================== a split vocabulary */
+
+namespace {
+
+/* One rank's sampler over an 80-token vocabulary split at `off`. Pieces "t00".."t79", so a
+ * grammar's admissible set is stated by number. */
+struct SplitRank {
+    Registry reg;
+    std::unique_ptr<Builder> b;
+    Sampler s;
+    SimpleVocab v;
+    int st = RAD_OK;
+    SplitRank(int rank, int64_t off, int64_t local) {
+        for (int i = 0; i < 80; ++i) {
+            char buf[8];
+            std::snprintf(buf, sizeof buf, "t%02d", i);
+            v.add(buf);
+        }
+        (void)reg.load_plugin(home() + "/kernels/libref.so", 0);
+        RadModelMeta meta{};
+        meta.arch_id = "sampler_split_mask";
+        meta.name = "sampler_split_mask";
+        RadBuildCtx bc{};
+        bc.rank = rank;
+        bc.world_size = 2;
+        bc.max_seqs = 1;
+        bc.max_tok = 1;
+        bc.max_ctx = 64;
+        bc.scope = "";
+        b = std::make_unique<Builder>(reg, meta, bc);
+        SamplerConfig cfg;
+        cfg.n_vocab = 80;
+        cfg.n_vocab_local = local;
+        cfg.max_seqs = 1;
+        cfg.world_size = 2;
+        cfg.rank = rank;
+        cfg.vocab_off = off;
+        cfg.max_hist = 16;
+        cfg.max_candidates = 8;
+        st = s.declare(b.get(), cfg);
+        s.attach_vocab(&v);
+    }
+    /* Global ids whose bit is set in staged row 0, below this rank's width. */
+    std::vector<int32_t> staged(int64_t off, int64_t local) const {
+        std::vector<int32_t> ids;
+        const uint32_t* m = s.staged_mask(0);
+        for (int64_t i = 0; i < local; ++i)
+            if ((m[i >> 5] >> (i & 31)) & 1u) ids.push_back((int32_t)(off + i));
+        return ids;
+    }
+};
+
+}  /* namespace */
+
+/* Under a split vocabulary the grammar fills a whole-vocabulary mask and each rank stages its own
+ * window of it, at a word-aligned offset by copy and at any other by bits. An off-by-one there
+ * admits another rank's tokens. The forced reasoning close checks the whole mask, sets only the
+ * close's bit on the rank holding it, and leaves the other rank with nothing. */
+TEST(each_rank_stages_its_window_of_the_grammar_mask) {
+    const int64_t splits[][2] = { { 32, 48 }, { 37, 43 } };
+    for (const auto& sp2 : splits) {
+        const int64_t off = sp2[0];
+        SplitRank r0(0, 0, off), r1(1, off, sp2[1]);
+        REQUIRE(r0.st >= 0 && r1.st >= 0);
+        auto stage = [&](uint64_t id, const SamplingParams& sp, bool check_mask) {
+            Request q = make_req(id, { 70 }, sp);
+            for (SplitRank* r : { &r0, &r1 }) {
+                std::string err;
+                REQUIRE(r->s.begin_request(id, sp, &err) >= 0);
+                REQUIRE(r->s.build_step({ &q }) >= 0);
+                if (check_mask) {
+                    int64_t n = 0;
+                    CHECK((r->s.staged_params(&n)[0].flags & RAD_SP_MASK) != 0);
+                }
+            }
+        };
+
+        SamplingParams sp = greedy_params();
+        sp.grammar = "root ::= \"t3\" [0-9]";               /* t30..t39, across both splits */
+        std::vector<int32_t> want0, want1;
+        for (int32_t id = 30; id <= 39; ++id) (id < off ? want0 : want1).push_back(id);
+        stage(1, sp, true);
+        CHECK(r0.staged(0, off) == want0);
+        CHECK(r1.staged(off, sp2[1]) == want1);
+
+        /* t60..t69 lie on rank 1 across its first word's top bits (from the source word after
+         * the one the window starts in) and its second word. */
+        SamplingParams hi = greedy_params();
+        hi.grammar = "root ::= \"t6\" [0-9]";
+        stage(9, hi, false);
+        std::vector<int32_t> want_hi;
+        for (int32_t id = 60; id <= 69; ++id) want_hi.push_back(id);
+        CHECK(r0.staged(0, off).empty());
+        CHECK(r1.staged(off, sp2[1]) == want_hi);
+
+        /* A spent thinking budget, the close on rank 1 and admitted by the grammar: only its
+         * bit, on rank 1. */
+        SamplingParams th = greedy_params();
+        th.grammar = "root ::= \"t3\" [0-9] | \"t50\"";
+        th.reasoning.close = 50;
+        th.reasoning.starts_open = true;
+        th.thinking_budget = 0;
+        stage(2, th, true);
+        CHECK(r0.staged(0, off).empty());
+        CHECK(r1.staged(off, sp2[1]) == (std::vector<int32_t>{ 50 }));
+
+        /* The grammar does not admit the close: the grammar's own masks stand. */
+        th.grammar = "root ::= \"t3\" [0-9]";
+        stage(3, th, false);
+        CHECK(r0.staged(0, off) == want0);
+        CHECK(r1.staged(off, sp2[1]) == want1);
+    }
+}
+
+/* ================================================================== the vocabulary-parallel merge */
+
+namespace {
+
+/* One libref op called as the engine calls it, through its kernel row. */
+int call_op(const Registry& reg, const char* op, std::vector<RadTensor> t,
+            std::vector<RadParam> p) {
+    const auto* rows = reg.rows_for(op);
+    if (!rows || rows->empty()) return RAD_E_NOKERNEL;
+    RadArgs a{};
+    a.t = t.data();
+    a.n_t = (int)t.size();
+    a.p = p.data();
+    a.n_p = (int)p.size();
+    a.world_size = 1;
+    return (*rows)[0]->info->launch(&a, nullptr);
+}
+
+RadTensor tensor2(void* data, uint32_t dtype, int64_t rows, int64_t cols) {
+    RadTensor t{};
+    t.data = data;
+    t.dtype = dtype;
+    t.rank = 2;
+    t.shape[0] = rows;
+    t.shape[1] = cols;
+    t.stride[0] = cols;
+    t.stride[1] = 1;
+    return t;
+}
+
+RadParam iparam(const char* k, long long v) {
+    RadParam p{};
+    p.key = k;
+    p.kind = RAD_P_INT;
+    p.ival = v;
+    return p;
+}
+
+}  /* namespace */
+
+/* Under a split vocabulary every sampled token goes top-k per shard, an all-gather, and the merge.
+ * That equals top-k over the whole row only if both stages break ties on the lower global id and
+ * the merge reads an empty slot (id 0xffffffff) as a hole, not as token 4294967295. Logits from a
+ * five-value alphabet make ties everywhere, and a -inf tail makes ties at -inf; rows ask for top_k
+ * 0, 1, 3 and 8 and one is greedy (no candidates). The splits are even, uneven, and narrower than
+ * the candidate width, which leaves holes the merge must step over. */
+TEST(the_split_vocabulary_merge_equals_top_k_over_the_whole_row) {
+    Registry reg;
+    const std::string libref = home() + "/kernels/libref.so";
+    if (reg.load_plugin(libref, 0) < 0) ARTIFACT_MISSING(libref);
+    struct Shape { int64_t V, C; std::vector<int64_t> splits; };
+    const Shape shapes[] = { { 37, 8, { 16, 20 } }, { 10, 16, { 4 } } };
+    constexpr int64_t M = 6;
+    const int64_t pw = (int64_t)(sizeof(RadSampleParams) / 4);
+    std::vector<RadSampleParams> prm((size_t)M);
+    const int32_t ks[M] = { 0, 1, 3, 8, 0, 0 };
+    for (int64_t m = 0; m < M; ++m) {
+        std::memset(&prm[(size_t)m], 0, sizeof(RadSampleParams));
+        prm[(size_t)m].top_k = ks[m];
+        prm[(size_t)m].mask_row = -1;
+    }
+    prm[4].flags = RAD_SP_GREEDY;
+    Mix r(31);
+    int holes = 0;
+    for (const Shape& sh : shapes) {
+        const int64_t V = sh.V, C = sh.C;
+        std::vector<float> lg((size_t)(M * V));
+        static const float alphabet[] = { -1.0f, 0.0f, 0.5f, 2.0f, 3.0f };
+        for (float& x : lg) x = alphabet[r.below(5)];
+        for (int64_t i = 4; i < V; ++i) lg[(size_t)(5 * V + i)] = -INFINITY;
+
+        std::vector<int32_t> wi((size_t)(M * C));
+        std::vector<float>   wv((size_t)(M * C));
+        std::vector<float>   lgc = lg;
+        REQUIRE_EQ(call_op(reg, "sample_topk",
+                           { tensor2(lgc.data(), RAD_F32, M, V),
+                             tensor2(prm.data(), RAD_U32, M, pw),
+                             tensor2(wi.data(), RAD_I32, M, C), tensor2(wv.data(), RAD_F32, M, C) },
+                           { iparam("M", M), iparam("n_vocab", V) }), RAD_OK);
+        CHECK_EQ(wi[(size_t)(4 * C)], -1);                      /* the greedy row: none */
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t k = 0; k < (ks[m] > 0 ? std::min<int64_t>(ks[m], C) : C); ++k)
+                holes += m != 4 && wi[(size_t)(m * C + k)] < 0;
+
+        for (int64_t split : sh.splits) {
+            const int64_t widths[2] = { split, V - split };
+            std::vector<uint32_t> gathered((size_t)(M * 2 * C * 2));
+            for (int rank = 0; rank < 2; ++rank) {
+                const int64_t off = rank ? split : 0, w = widths[rank];
+                std::vector<float> shard((size_t)(M * w));
+                for (int64_t m = 0; m < M; ++m)
+                    for (int64_t i = 0; i < w; ++i)
+                        shard[(size_t)(m * w + i)] = lg[(size_t)(m * V + off + i)];
+                std::vector<int32_t>  ci((size_t)(M * C));
+                std::vector<float>    cv((size_t)(M * C));
+                std::vector<uint32_t> pairs((size_t)(M * C * 2));
+                REQUIRE_EQ(call_op(reg, "sample_topk",
+                                   { tensor2(shard.data(), RAD_F32, M, w),
+                                     tensor2(prm.data(), RAD_U32, M, pw),
+                                     tensor2(ci.data(), RAD_I32, M, C),
+                                     tensor2(cv.data(), RAD_F32, M, C),
+                                     tensor2(pairs.data(), RAD_U32, M, 2 * C) },
+                                   { iparam("M", M), iparam("n_vocab", w),
+                                     iparam("vocab_off", off) }), RAD_OK);
+                /* all_gather with row = 2 * n_cand: each position's pairs from both ranks side
+                 * by side. */
+                for (int64_t m = 0; m < M; ++m)
+                    std::memcpy(&gathered[(size_t)(m * 4 * C + rank * 2 * C)],
+                                &pairs[(size_t)(m * 2 * C)], (size_t)(2 * C) * 4);
+            }
+            std::vector<int32_t> mi((size_t)(M * C), 7);
+            std::vector<float>   mv((size_t)(M * C), 7.0f);
+            REQUIRE_EQ(call_op(reg, "sample_merge_topk",
+                               { tensor2(gathered.data(), RAD_U32, M, 4 * C),
+                                 tensor2(prm.data(), RAD_U32, M, pw),
+                                 tensor2(mi.data(), RAD_I32, M, C),
+                                 tensor2(mv.data(), RAD_F32, M, C) },
+                               { iparam("M", M), iparam("n_cand", C) }), RAD_OK);
+            CHECK(mi == wi);
+            CHECK(std::memcmp(mv.data(), wv.data(), mv.size() * 4) == 0);
+
+            /* The same merge into 64-bit ids: a hole is -1, not 4294967295. */
+            std::vector<int64_t> mi64((size_t)(M * C), 7);
+            REQUIRE_EQ(call_op(reg, "sample_merge_topk",
+                               { tensor2(gathered.data(), RAD_U32, M, 4 * C),
+                                 tensor2(prm.data(), RAD_U32, M, pw),
+                                 tensor2(mi64.data(), RAD_I64, M, C),
+                                 tensor2(mv.data(), RAD_F32, M, C) },
+                               { iparam("M", M), iparam("n_cand", C) }), RAD_OK);
+            bool same = true;
+            for (size_t k = 0; k < mi64.size(); ++k) same = same && mi64[k] == (int64_t)wi[k];
+            CHECK(same);
+        }
+    }
+    /* Holes inside a row's top_k, past every live candidate, were reached. */
+    CHECK(holes > 0);
+}
+
+/* ================================================================== logprobs with DRY breakers */
+
+/* A DRY row with a sequence breaker has its raw logprob recovered with the breaker's cap, as the
+ * kernel applied it. "\n 22 23" repeats with 21 after it, a repeat of 3 (penalty 0.5 * 1.75); the
+ * "\n" two tokens from the end caps it at 2 (penalty 0.5). Tokens 0..20 appear twice, so the
+ * frequency penalty puts them at 3 against 21's 5 - 1 - 0.5 = 3.5: 21 is chosen from outside the
+ * summary, and undoing the uncapped penalty would be off by 0.375. */
+TEST(a_dry_row_with_breakers_has_its_raw_logprob) {
+    std::vector<std::string> pieces;
+    for (int i = 0; i < 32; ++i) pieces.push_back("t" + std::to_string(i) + ".");
+    pieces[24] = "\n";
+    SimpleVocab v(pieces);
+    HostChain ch(32, 1, 0, &v);
+    NEED_CHAIN(ch)
+    SamplingParams sp;
+    sp.top_k = 1;
+    sp.temp = 0.8f;
+    sp.freq_penalty = 1.0f;
+    sp.dry_multiplier = 0.5f;
+    sp.dry_base = 1.75f;
+    sp.dry_allowed_length = 2;
+    sp.dry_seq_breakers = { "\n" };
+    sp.n_probs = 0;
+    Request a = make_req(1, outside_prompt({ 24, 22, 23, 21 }, { 24, 22, 23 }), sp);
+    const std::vector<float> lg = outside_logits(5.0f, 5.0f, 0.0f);
+    const int32_t t = ch.step1(a, lg);
+    CHECK_EQ(t, 21);
+    int64_t n = 0;
+    CHECK_EQ(ch.s.staged_params(&n)[0].dry_rep_limit, 2);
+
+    TokenLogprobs lp;
+    CHECK_OK(ch.s.logprobs_for(0, t, &lp));
+    CHECK_NEAR(lp.logprob, 5.0 - log_sum_exp(lg), 1e-5);
+}
+
+/* ================================================== the coupled verify row */
+
+/* THE COUPLED STATE AT THE SAMPLER'S OWN BUILD.
+ *
+ * The engine binds a round's state at `n_out + (round - 1)` (core/sched/mtp_couple_bind.h, through
+ * rad_mtp_couple_verify_pos), and build_step stages row k of the request at `n_out + k`, taking the
+ * state only when it names that exact row (rad_mtp_couple_binds). This drives the REAL build_step
+ * with the coupling on: the bound rounds become the draft rows' states, the bonus row stays
+ * unbound, and a state one position ahead -- what the engine's old `base + n_acc` formula produced
+ * once a commit came up short -- is refused. A refused row is deliberately silent in production;
+ * here it is the assertion.
+ *
+ * The verify op is declared by the spechub plugin, whose host row (ref_mtp_couple_verify) is what
+ * makes the declaration succeed here; build_step alone is driven, so the op never runs. */
+TEST(the_coupled_state_is_staged_only_at_the_row_it_was_bound_for) {
+    HostChain ch(64, 2, 3, nullptr, 8, "spechub.so", true);
+    NEED_CHAIN(ch)
+
+    const int32_t draft[3] = { 21, 22, 23 };
+    RadMtpCoupleState bound[3];
+    Request r = bind_couple_req(ch, 7, { 1, 2, 3 }, draft, 3, bound);
+    const uint64_t n_out = r.output.size();
+
+    std::vector<Request*> reqs = { &r };
+    CHECK_OK(ch.s.build_step(reqs));
+    int64_t n = 0;
+    const DeviceSampleParams* p = ch.s.staged_params(&n);
+    CHECK_EQ(n, 4);                       /* three draft rows and the bonus row */
+    CHECK(ch.s.staged_any_couple());
+    for (int k = 0; k < 3; ++k) {
+        CHECK_EQ(ch.s.staged_couple(k).round, k + 1);
+        CHECK_EQ(ch.s.staged_couple(k).x, draft[k]);
+        CHECK_EQ(ch.s.staged_couple(k).pos, rad_mtp_couple_verify_pos(n_out, k + 1));
+        /* The row is sampled at the position its state names -- asserted against the row itself,
+         * not through the formula, so a drifted formula cannot move both sides together. */
+        CHECK_EQ(p[k].pos, n_out + (uint64_t)k);
+        CHECK_EQ(ch.s.staged_couple(k).pos, p[k].pos);
+    }
+    CHECK_EQ(ch.s.staged_couple(3).round, 0);   /* the bonus row carries no law */
+
+    /* A position one ahead of the row: every row is refused, so the batch issues no verify. */
+    RadMtpCoupleState ahead[3];
+    couple_states(r.id, r.sp.seed, draft, 3, rad_mtp_couple_verify_pos(n_out, 1) + 1, ahead);
+    CHECK_OK(ch.s.set_mtp_couple(r.id, ahead, 3));
+    CHECK_OK(ch.s.build_step(reqs));
+    CHECK(!ch.s.staged_any_couple());
+    for (int k = 0; k < 4; ++k) CHECK_EQ(ch.s.staged_couple(k).round, 0);
+
+    /* REUSE: an ended request's binding is gone, and a new one starts unbound. */
+    ch.s.end_request(r.id);
+    CHECK_EQ(ch.s.set_mtp_couple(r.id, bound, 3), RAD_E_NOTFOUND);
+    Request r2 = make_req(8, { 1, 2, 3 }, r.sp);
+    r2.draft = draft;
+    r2.n_draft = 3;
+    std::string err;
+    CHECK_OK(ch.s.begin_request(r2.id, r2.sp, &err));
+    CHECK_OK(ch.s.build_step({ &r2 }));
+    CHECK(!ch.s.staged_any_couple());
+}
+
+/* THE SNAPSHOT THE EVIDENCE READS.
+ *
+ * In the coupled serial path build_step stages the bound rows, then the drafter's build_greedy
+ * clears any_couple_ and replaces the staged rows before collect_step's wait returns. An evidence
+ * line gated on staged_any_couple() therefore never fires -- and forced, it would list the greedy
+ * pass's rows. This drives the real chain for two requests: build_step, run() issuing the verify
+ * op, build_greedy (where issue_serial_drafter calls it), then the evidence decision over the
+ * frozen snapshot. The negatives are what the line must not count: a terminal request, another
+ * step's snapshot, and a host row. */
+TEST(the_coupled_evidence_survives_the_drafters_greedy_build) {
+    HostChain ch(64, 2, 3, nullptr, 8, "spechub.so", true);
+    NEED_CHAIN(ch)
+
+    const int32_t draft[3] = { 21, 22, 23 };
+    Request a = bind_couple_req(ch, 7, { 1, 2, 3 }, draft, 3);
+    Request b = bind_couple_req(ch, 8, { 4, 5, 6 }, draft, 3);
+
+    std::vector<float> lg(8 * 64, 0.0f);   /* two requests, 3 draft rows + bonus each */
+    for (int row = 0; row < 8; ++row) lg[(size_t)row * 64 + 5] = 5.0f;
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &a, &b }, lg, &tok));
+    const int64_t step = ch.step_no - 1;
+
+    const Sampler::CoupleBuild& cb = ch.s.couple_build();
+    CHECK_EQ(cb.step, step);
+    CHECK_EQ(cb.rows, (int64_t)6);
+    REQUIRE_EQ(cb.seqs.size(), (size_t)2);
+    CHECK_EQ(cb.seqs[0].first, (uint64_t)7);
+    CHECK_EQ(cb.seqs[0].second, (int64_t)3);
+    CHECK_EQ(cb.seqs[1].first, (uint64_t)8);
+    CHECK_EQ(cb.seqs[1].second, (int64_t)3);
+    /* run() issued the verify op for THIS build, not merely staged rows for it. */
+    CHECK_EQ(ch.s.staged_couple_issued_step(), step);
+
+    /* The drafter's greedy passes, where issue_serial_drafter runs them: after the build, before
+     * the wait. The old gate is false now; the snapshot is not the greedy pass's. */
+    CHECK_OK(ch.s.build_greedy(4));
+    CHECK(!ch.s.staged_any_couple());
+    CHECK_EQ(ch.s.couple_build().step, step);
+    CHECK_EQ(ch.s.couple_build().rows, (int64_t)6);
+
+    auto all_live = [](uint64_t) { return true; };
+    MtpCoupleEvidence ev = mtp_couple_evidence(cb, step, RAD_DOMAIN_DEVICE, all_live);
+    CHECK_EQ(ev.rows, (int64_t)6);
+    CHECK(ev.device);
+    CHECK_EQ(ev.seqs, std::string("7,8"));
+
+    /* A terminal request is not counted: b finished while the step ran. */
+    ev = mtp_couple_evidence(cb, step, RAD_DOMAIN_DEVICE, [](uint64_t s) { return s == 7; });
+    CHECK_EQ(ev.rows, (int64_t)3);
+    CHECK_EQ(ev.seqs, std::string("7"));
+
+    /* Nothing live, or another step's snapshot: no evidence. */
+    CHECK_EQ(mtp_couple_evidence(cb, step, RAD_DOMAIN_DEVICE, [](uint64_t) { return false; }).rows,
+             (int64_t)0);
+    CHECK_EQ(mtp_couple_evidence(cb, step + 1, RAD_DOMAIN_DEVICE, all_live).rows, (int64_t)0);
+
+    /* A host row is reported as host, not read as a device verify. */
+    ev = mtp_couple_evidence(cb, step, RAD_DOMAIN_HOST, all_live);
+    CHECK(!ev.device);
+    CHECK_EQ(ev.rows, (int64_t)6);
+}
+
+/* --draft-verify block: the chain rows bound from round 1 on, consecutively, carry the block's
+ * length in `blk` (what the verify's round-1 row decides from); the bonus row and a row after a
+ * gap do not, and without the flag nothing is marked. */
+TEST(block_verification_marks_the_consecutive_bound_rows_of_a_chain) {
+    HostChain ch(64, 2, 3, nullptr, 8, "spechub.so", true, true);
+    NEED_CHAIN(ch)
+    const int32_t draft[3] = { 21, 22, 23 };
+    RadMtpCoupleState bound[3];
+    Request r = bind_couple_req(ch, 7, { 1, 2, 3 }, draft, 3, bound);
+    std::vector<Request*> reqs = { &r };
+    CHECK_OK(ch.s.build_step(reqs));
+    for (int k = 0; k < 3; ++k) CHECK_EQ(ch.s.staged_couple(k).blk, 3);
+    CHECK_EQ(ch.s.staged_couple(3).blk, 0);
+
+    /* row 1 stale: the block is row 0 alone; row 2 is bound but past the gap, so token-wise */
+    bound[1].pos += 1;
+    CHECK_OK(ch.s.set_mtp_couple(r.id, bound, 3));
+    CHECK_OK(ch.s.build_step(reqs));
+    CHECK_EQ(ch.s.staged_couple(0).blk, 1);
+    CHECK_EQ(ch.s.staged_couple(1).round, 0);
+    CHECK_EQ(ch.s.staged_couple(2).round, 3);
+    CHECK_EQ(ch.s.staged_couple(2).blk, 0);
+
+    /* the same chain without the flag is not marked */
+    HostChain plain(64, 2, 3, nullptr, 8, "spechub.so", true, false);
+    REQUIRE(plain.ok);
+    Request rp = bind_couple_req(plain, 7, { 1, 2, 3 }, draft, 3);
+    CHECK_OK(plain.s.build_step({ &rp }));
+    for (int k = 0; k < 3; ++k) CHECK_EQ(plain.s.staged_couple(k).blk, 0);
+}
+
+/* TRAVERSAL VERIFICATION THROUGH THE SAMPLER (--draft-verify traversal, abi/rad_mtp_traversal.h).
+ *
+ * The chain 21, 22, 23 with a point-mass draft law at every round. The sampler stages the per-row
+ * topology plane (parent row, draft token) and issues `mtp_trav_verify` instead of the row-wise
+ * verify. With the target peaked on 31 at every row the walk rejects the chain (the first draft's
+ * ratio is ~e^-20) and the root row's token comes from the residual law, 31; with the target
+ * peaked on each draft the walk accepts the whole chain and the final token is the bonus row's
+ * own pick. */
+TEST(traversal_verification_walks_the_staged_chain_through_the_sampler) {
+    HostChain ch(64, 2, 3, nullptr, 8, "spechub.so", true, false, true);
+    NEED_CHAIN(ch)
+    CHECK(ch.s.staged_couple_op() != RAD_NULL_HANDLE);
+    const int32_t draft[3] = { 21, 22, 23 };
+    RadMtpCoupleState bound[3];
+    Request r = bind_couple_req(ch, 7, { 1, 2, 3 }, draft, 3, bound);
+
+    std::vector<float> lg(4 * 64, 0.0f);
+    for (int row = 0; row < 4; ++row) lg[(size_t)row * 64 + 31] = 20.0f;
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    REQUIRE_EQ(tok.size(), (size_t)4);
+    CHECK_EQ(tok[0], 31);   /* the chain is rejected at its first draft: the residual's token */
+
+    CHECK_OK(ch.s.set_mtp_couple(r.id, bound, 3));
+    std::vector<float> lg2(4 * 64, 0.0f);
+    lg2[0 * 64 + 21] = 20.0f;
+    lg2[1 * 64 + 22] = 20.0f;
+    lg2[2 * 64 + 23] = 20.0f;
+    lg2[3 * 64 + 9]  = 20.0f;
+    CHECK_OK(ch.step({ &r }, lg2, &tok));
+    CHECK_EQ(tok[0], 21);
+    CHECK_EQ(tok[1], 22);
+    CHECK_EQ(tok[2], 23);
+    CHECK_EQ(tok[3], 9);
+}
+
+/* The planes are sized for the rows a step can sample: one per token the step carries, so never
+ * more than max_tok, and never fewer than max_seqs (a drafter's greedy pass). */
+TEST(the_sampler_rows_are_bounded_by_the_steps_tokens) {
+    Registry reg;
+    (void)reg.load_plugin(home() + "/kernels/libref.so", 0);
+    Sampler s;
+    SamplerConfig cfg;
+    cfg.n_vocab = 16; cfg.n_vocab_local = 16; cfg.max_seqs = 4; cfg.max_spec = 7;
+    cfg.max_tok = 8; cfg.max_hist = 16; cfg.max_candidates = 8;
+    CHECK_OK(declare_sampler_only(reg, s, cfg, "sampler_rows", 8, 7));
+    const int32_t d[7] = { 1, 2, 3, 4, 5, 6, 7 };
+    Request r = make_req(1, { 1 }, greedy_params());
+    r.n_draft = 7;
+    r.draft = d;
+    CHECK_OK(s.build_step({ &r }));
+    Request q = make_req(2, { 1 }, greedy_params());
+    CHECK_EQ(s.build_step({ &r, &q }), RAD_E_FULL);
+    CHECK_OK(s.build_greedy(4));
+
+    /* A token bound below the sequences: a greedy pass still fits every sequence. */
+    Sampler t;
+    cfg.max_tok = 2;
+    CHECK_OK(declare_sampler_only(reg, t, cfg, "sampler_rows", 8, 7));
+    CHECK_OK(t.build_greedy(4));
+    CHECK_EQ(t.build_greedy(5), RAD_E_FULL);
+}
+
+/* A DRAFT PASS'S BUILD LEAVES THE STEP'S STAGING TO ITS UPLOAD.
+ *
+ * issue_serial_drafter and block_pass build their greedy passes right after the step's chain was
+ * issued, and on a card that chain's uploads read the pinned staging only when the stream reaches
+ * them, behind the step's forward pass. build_greedy zeroed the n-gram pairs there, so on a server
+ * with a drafter a banning request uploaded n = 0 and was never banned on the card. Host-site ops
+ * join their stream before they run, so the race itself cannot show on the host backend; the
+ * pairs are checked instead, and the ban still runs in the step after the greedy build. */
+TEST(a_drafters_greedy_build_leaves_the_steps_ngram_pairs_to_its_upload) {
+    HostChain ch(16, 2, 0);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.ngram_ban_n = 2;
+    sp.ngram_window = 8;
+    /* 4 followed 3 once, so after the last 3 the ban removes 4 and 5 is the argmax. */
+    std::vector<float> lg(16, 0.0f);
+    lg[4] = 2.0f;
+    lg[5] = 1.0f;
+    Request a = make_req(1, { 3, 4, 3 }, sp);
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &a }, lg, &tok));
+    CHECK_EQ(tok[0], 5);
+    CHECK_EQ(ch.s.staged_ngram(0)[0], 2);
+    CHECK_EQ(ch.s.staged_ngram(0)[1], 8);
+
+    CHECK_OK(ch.s.build_greedy(2));
+    CHECK_EQ(ch.s.staged_ngram(0)[0], 2);
+    CHECK_EQ(ch.s.staged_ngram(0)[1], 8);
+
+    Request b = make_req(2, { 3, 4, 3 }, sp);
+    CHECK_OK(ch.step({ &b }, lg, &tok));
+    CHECK_EQ(tok[0], 5);
+}
+
+/* A top-1 row keeps its one candidate through every cut, so a step of top-1 rows issues none: a
+ * greedy row asking for logprobs (a top-1 chain row, as every greedy row is under a split
+ * vocabulary) with top-p, min-p, typical and XTC set samples its argmax and its logprob without
+ * them. A row with more than one candidate issues all four. Every row of a drafter's greedy pass
+ * is top-1 too, with those fields at 0; under a split vocabulary it issued top-p and typical, a
+ * max and a sum over the candidate width a row, every round. */
+TEST(a_top1_row_issues_no_candidate_cut) {
+    HostChain ch(32, 2, 0);
+    NEED_CHAIN(ch)
+    auto issued = [&](const char* name) {
+        ch.ctx.flush_issued();
+        for (const OpInfo& o : ch.prog.ops)
+            if (o.op == name && o.issued) return true;
+        return false;
+    };
+    static const char* const kCuts[] = { "sample_topp", "sample_minp", "sample_typical",
+                                         "sample_xtc" };
+    SamplingParams g = greedy_params();
+    g.n_probs = 1;
+    g.top_p = 0.5f;
+    g.min_p = 0.1f;
+    g.typical_p = 0.5f;
+    g.xtc_probability = 1.0f;
+    g.xtc_threshold = 0.01f;
+    std::vector<float> lg(32);
+    for (int t = 0; t < 32; ++t) lg[(size_t)t] = 0.1f * (float)t;
+    Request a = make_req(1, { 1 }, g);
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &a }, lg, &tok));
+    CHECK_EQ(tok[0], 31);
+    TokenLogprobs lp;
+    CHECK_OK(ch.s.logprobs_for(0, tok[0], &lp));
+    CHECK_NEAR(lp.logprob, lg[31] - log_sum_exp(lg), 1e-5);
+    for (const char* op : kCuts) CHECK(!issued(op));
+
+    SamplingParams two = g;
+    two.temp = 1.0f;
+    two.top_k = 2;
+    Request b = make_req(2, { 1 }, two);
+    CHECK_OK(ch.step({ &b }, lg, &tok));
+    for (const char* op : kCuts) CHECK(issued(op));
+}
+
+TEST(accept_tree_invalid_args_and_accept_cut_at_eog_boundaries) {
+    const int32_t d[3] = { 4, 5, 6 };
+    const int32_t t[4] = { 4, 5, 6, 7 };
+    int32_t out[4] = {}, path[3] = {}, n = -1;
+
+    CHECK_EQ(accept_tree(nullptr, nullptr, 3, t, out, path, &n), RAD_E_INVAL);
+    CHECK_EQ(accept_tree(d, nullptr, 3, nullptr, out, path, &n), RAD_E_INVAL);
+    CHECK_EQ(accept_tree(d, nullptr, 3, t, nullptr, path, &n), RAD_E_INVAL);
+    CHECK_EQ(accept_tree(d, nullptr, 3, t, out, nullptr, &n), RAD_E_INVAL);
+    CHECK_EQ(accept_tree(d, nullptr, 3, t, out, path, nullptr), RAD_E_INVAL);
+    CHECK_EQ(accept_tree(d, nullptr, -1, t, out, path, &n), RAD_E_INVAL);
+
+    /* Out-of-range parent indices fall back to chain parent j - 1. */
+    const int32_t bad_parent[3] = { -1, 9, 99 };
+    CHECK_OK(accept_tree(d, bad_parent, 3, t, out, path, &n));
+    CHECK_EQ(n, 3);
+    CHECK((std::vector<int32_t>(out, out + 4) == std::vector<int32_t>{ 4, 5, 6, 7 }));
+
+    /* accept_cut_at_eog cuts at the first EOG in [0..n_accepted]. */
+    auto is_eog = [](int32_t tok) { return tok == 99; };
+    const int32_t e0[4] = { 99, 1, 2, 3 };
+    const int32_t e2[4] = { 1, 2, 99, 3 };
+    const int32_t e3[4] = { 1, 2, 3, 99 };
+    const int32_t en[4] = { 1, 2, 3, 4 };
+    CHECK_EQ(accept_cut_at_eog(e0, 3, is_eog), 0);
+    CHECK_EQ(accept_cut_at_eog(e2, 3, is_eog), 2);
+    CHECK_EQ(accept_cut_at_eog(e3, 3, is_eog), 3);
+    CHECK_EQ(accept_cut_at_eog(en, 3, is_eog), 3);
+}
+
+TEST(sampler_refuses_nonfinite_penalties_and_argmax_skips_leading_nan) {
+    HostChain ch(8, 1, 0);
+    NEED_CHAIN(ch)
+    std::string why;
+    SamplingParams sp;
+    sp.temp = 0.7f;
+    sp.rep_penalty = std::numeric_limits<float>::infinity();
+    CHECK_EQ(ch.s.check_request(sp, &why), RAD_E_INVAL);
+    sp.rep_penalty = 1e-40f;
+    CHECK_EQ(ch.s.check_request(sp, &why), RAD_E_INVAL);
+    sp.rep_penalty = 1.0f;
+    sp.dry_multiplier = std::numeric_limits<float>::infinity();
+    CHECK_EQ(ch.s.check_request(sp, &why), RAD_E_INVAL);
+
+    /* Greedy argmax must skip NaN at token 0 and select the largest finite logit. */
+    std::vector<float> lg = { std::numeric_limits<float>::quiet_NaN(), 1.0f, 3.5f, 2.0f,
+                              0.0f, 0.0f, 0.0f, 0.0f };
+    Request r = make_req(9001, { 1 }, greedy_params());
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    CHECK_EQ(tok[0], 2);
+}
+
+TEST(host_ref_handles_nan_logits_without_ub) {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<float> lg = { nan, 1.0f, nan, 3.0f, -INFINITY, 2.0f };
+    CandidateSet s;
+    s.from_logits(lg.data(), (int32_t)lg.size());
+    s.sort_desc();
+    CHECK_EQ(s.c[0].id, 3);
+    CHECK_EQ(s.c[1].id, 5);
+    CHECK_EQ(s.c[2].id, 1);
+    CHECK(std::isnan(s.c[4].logit) && std::isnan(s.c[5].logit));
+
+    CandidateSet s2;
+    s2.from_logits(lg.data(), (int32_t)lg.size());
+    host_softmax(s2, false);
+    CHECK(s2.c[0].p == 0.0f && s2.c[2].p == 0.0f);
+    CHECK(std::isfinite(s2.c[3].p) && s2.c[3].p > 0.5f);
+
+    CandidateSet s3;
+    s3.from_logits(lg.data(), (int32_t)lg.size());
+    const int32_t pick = host_pick(s3, 42, 7);
+    CHECK(pick == 1 || pick == 3 || pick == 5);
+    CHECK(s3.c[0].p == 0.0f && s3.c[2].p == 0.0f);
+
+    CandidateSet s4;
+    s4.from_logits(lg.data(), (int32_t)lg.size());
+    host_temp(s4, 0.0f);
+    CHECK_EQ(host_pick(s4, 1, 0), 3);
+}
+
+RAD_TEST_MAIN()
