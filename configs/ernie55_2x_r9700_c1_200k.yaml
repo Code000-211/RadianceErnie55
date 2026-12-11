@@ -8,7 +8,8 @@ models:
     tp: 2
     max-model-len: 200000
     max-num-seqs: 1
-    max-num-batched-tokens: 1024
+    max-num-batched-tokens: 4096
+    checkpoint-interval: 4096
     kv-cache-dtype: i8
     placement: expert_tiered
     host-pool-mib: 112640
