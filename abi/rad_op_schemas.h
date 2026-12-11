@@ -684,6 +684,47 @@ static const RadOperandSpec kRadSo_336[] = { RAD_SO_IN("x"), RAD_SO_IN("seed"), 
 static const RadOperandSpec kRadSo_338[] = { RAD_SO_IN("x"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_337[] = { RAD_SO_IN("q"), RAD_SO_IN("k"), RAD_SO_IN("v"), RAD_SO_IN("cos_sin"), RAD_SO_IN("positions"), RAD_SO_IN("cu_seqlens"), RAD_SO_OUT("out") };
 
+
+/* ---- radmath Multi-Kernel Fusion device-only op parameter & operand specs ---- */
+static const RadParamSpec kRadSp_mf_irope_vp[] = {
+    RAD_SP_I("M"), RAD_SP_I("heads"), RAD_SP_I("head_dim"), RAD_SP_I("rank"),
+    RAD_SP_F("theta"), RAD_SP_FO("scale"), RAD_SP_FO("yarn_factor"), RAD_SP_FO("yarn_low"),
+    RAD_SP_FO("yarn_high"), RAD_SP_FO("yarn_magnitude"), RAD_SP_S("dtype")
+};
+static const RadParamSpec kRadSp_mf_kv_nrs[] = {
+    RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("block_size"), RAD_SP_F("eps"),
+    RAD_SP_F("theta"), RAD_SP_FO("scale"), RAD_SP_FO("yarn_factor"), RAD_SP_FO("yarn_low"),
+    RAD_SP_FO("yarn_high"), RAD_SP_FO("yarn_magnitude"), RAD_SP_S("dtype")
+};
+static const RadParamSpec kRadSp_mf_q_nr[] = {
+    RAD_SP_I("M"), RAD_SP_I("n_head"), RAD_SP_I("head_dim"), RAD_SP_F("eps"),
+    RAD_SP_F("theta"), RAD_SP_FO("scale"), RAD_SP_FO("yarn_factor"), RAD_SP_FO("yarn_low"),
+    RAD_SP_FO("yarn_high"), RAD_SP_FO("yarn_magnitude"), RAD_SP_S("dtype")
+};
+static const RadParamSpec kRadSp_mf_vha_hq[] = {
+    RAD_SP_I("M"), RAD_SP_I("heads"), RAD_SP_I("head_dim"), RAD_SP_I("rank"),
+    RAD_SP_I("group"), RAD_SP_S("dtype")
+};
+
+static const RadOperandSpec kRadSo_mf_irope_vp[] = {
+    RAD_SO_IO("x"), RAD_SO_IN("positions"), RAD_SO_WGT("u"), RAD_SO_OUT("part")
+};
+static const RadOperandSpec kRadSo_mf_kv_nrs[] = {
+    RAD_SO_IN("kv_tmp"), RAD_SO_WGT("w_norm"), RAD_SO_IN("positions"),
+    RAD_SO_IN("slot_mapping"), RAD_SO_IO("kv_cache")
+};
+static const RadOperandSpec kRadSo_mf_q_nr[] = {
+    RAD_SO_IN("q_raw"), RAD_SO_IN("positions"), RAD_SO_OUT("q_out")
+};
+static const RadOperandSpec kRadSo_mf_vha_gate_hq[] = {
+    RAD_SO_IN("x"), RAD_SO_WGT("v"), RAD_SO_IN("part"), RAD_SO_IN("gate"),
+    RAD_SO_OUT("q"), RAD_SO_OUT("scale")
+};
+static const RadOperandSpec kRadSo_mf_vha_hq[] = {
+    RAD_SO_IN("x"), RAD_SO_WGT("v"), RAD_SO_IN("part"),
+    RAD_SO_OUT("q"), RAD_SO_OUT("scale")
+};
+
 static const RadOpSchema kRadOpSchemas[] = {
     { "act_mul", RAD_SCH_ARR(kRadSp_0), RAD_SCH_ARR(kRadSo_0), "y = act(a) * b, `act` \\\"silu\\\", \\\"gelu\\\" (exact erf), \\\"gelu_tanh\\\", \\\"sigmoid\\\", \\\"quick_gelu\\\" or \\\"relu\\\" (relu(x)^2 with one tensor in both operands). The activation is rounded to y's dtype before the product, which is the unfused pair. `a` and `b` may be column slices of one fused row." },
     { "add", RAD_SCH_ARR(kRadSp_1), RAD_SCH_ARR(kRadSo_0), "y = a + b. An operand carrying exactly n elements against a taller output broadcasts along rows; nothing else broadcasts. With `div`, y = rd(rd(a + b) / div), rd y's dtype: the last sum of a mean taken pairwise." },
@@ -870,6 +911,9 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "hc_write_read", RAD_SCH_ARR(kRadSp_102), RAD_SCH_ARR(kRadSo_295), "The previous connection's write fused in front of this connection's read: h[s] += inj_prev[s] * x for each stream (hc_write, with `x` on entry holding the previous block's output y), then hc_read of the updated h, its outputs as hc_read's (`x` on exit is the block input). Same parameters and weights as hc_read." },
     { "hca_attn", RAD_SCH_ARR(kRadSp_103), RAD_SCH_ARR(kRadSo_116), "ERNIE-5.5 HCA causal latent MQA over compressed block pages union raw sliding window with a per-head softmax denominator sink. Without `raw_used`, raw token t of sequence s is at raw_bt[s][t / block_size]; with it (the window group's seqused, i32 [S]) the table starts at first = positions[cu[s]] + (cu[s+1] - cu[s]) - raw_used[s], token t is at raw_bt[s][(t - first) / block_size], and the window is clamped to [first, first + cols * block_size). `ratio` 0 has no compressed entries (comp_kv and comp_bt may then be absent). With `anchor` 1 every row of a sequence sees its first row's window and the keys up to its last row: compressed blocks j < (a + 1) / ratio and raw tokens a - window < t <= e, a and e the positions of its first and last rows (a block drafter's non-causal block)." },
     { "hca_compress", RAD_SCH_ARR(kRadSp_104), RAD_SCH_ARR(kRadSo_117), "ERNIE-5.5 HCA KV block compressor: per-block channel softmax pooling over `ratio` keys with position bias `ape`, bf16 RMSNorm with gain `w`, and GPT-J YaRN RoPE on [rotary_offset, rotary_offset + rotary_dim) at block position `pos`." },
+    { "hca_irope_vha_partial", RAD_SCH_ARR(kRadSp_mf_irope_vp), RAD_SCH_ARR(kRadSo_mf_irope_vp), "ERNIE-5.5 device-only 2-op fusion: inverse GPT-J YaRN RoPE on [448, 512) in-place + vha_postmix_partial f32." },
+    { "hca_kv_norm_rope_store", RAD_SCH_ARR(kRadSp_mf_kv_nrs), RAD_SCH_ARR(kRadSo_mf_kv_nrs), "ERNIE-5.5 device-only 3-op fusion: rmsnorm(512) + GPT-J YaRN RoPE [448, 512) + paged bf16 kv_store." },
+    { "hca_q_norm_rope", RAD_SCH_ARR(kRadSp_mf_q_nr), RAD_SCH_ARR(kRadSo_mf_q_nr), "ERNIE-5.5 device-only 2-op fusion: per-head weightless rmsnorm_p(512) + shared-angle GPT-J YaRN RoPE [448, 512)." },
     { "head_gate", RAD_SCH_ARR(kRadSp_105), RAD_SCH_ARR(kRadSo_118), "x = rd(x rd(2 rd(sigmoid(g)))) per head: LTX-2's gated attention output." },
     { "idx_pool_gated", RAD_SCH_ARR(kRadSp_277), RAD_SCH_ARR(kRadSo_313), "The compressed indexer's group key (Hy4-Flash). Per group of `ratio` token keys, in f32: val_s = wv x_s; gat_s = wg x_s + ape[s]; softmax over the slots per channel; y = sum_s val_s p_s; z = round(gain * (y * rsqrt(mean y^2 + eps))); then the last `rotary_dim` channels rotated as adjacent pairs at the group's first position (mode gptj, or imrope_gptj with `sections`, pos [3, W]) and rounded again. Written to cache[page[w]] and/or out[w]." },
     { "idx_pool_gated_fp8", RAD_SCH_ARR(kRadSp_277), RAD_SCH_ARR(kRadSo_314), "idx_pool_gated's group key kept in f32 (no rounding after the norm or the rotation), then quantised with ascending-stride Walsh-Hadamard transform times n^-0.5, E4M3 codes at scale 2^ceil(log2(max(amax, 1e-4) / 448)), nearest even. Written to the packed u8 cache page (dsa_pool's [pages, 1, 4, 34]: 128 codes, f32 scale at byte 128; n 128) and/or q [W, n] E4M3 with scale [W, 1] f32." },
@@ -1108,6 +1152,8 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "timestep_embed_f64", RAD_SCH_ARR(kRadSp_226), RAD_SCH_ARR(kRadSo_255), "sinusoidal embedding of unscaled timesteps, with f64 frequencies and trigonometry, f32 output." },
     { "to_rgba8", RAD_SCH_ARR(kRadSp_31), RAD_SCH_ARR(kRadSo_2), "decoded pixels in [-1, 1] to bytes as diffusers' postprocess makes them: round(clamp(bf16(bf16(clamp(x) / 2) + 0.5), 0, 1) * 255), u8 out." },
     { "token_map", RAD_SCH_ARR(kRadSp_204), RAD_SCH_ARR(kRadSo_256), "mapped[m] = table[ids[m]], -1 for an id outside [0, n_vocab): ids through an id table." },
+    { "vha_finish_gate_had_quant_i8g", RAD_SCH_ARR(kRadSp_mf_vha_hq), RAD_SCH_ARR(kRadSo_mf_vha_gate_hq), "ERNIE-5.5 DSA device-only 3-op fusion: vha_postmix_finish + bf16-rounded sigmoid gate mul + width-128 Hadamard int8 group-256 quant." },
+    { "vha_finish_had_quant_i8g", RAD_SCH_ARR(kRadSp_mf_vha_hq), RAD_SCH_ARR(kRadSo_mf_vha_hq), "ERNIE-5.5 HCA device-only 2-op fusion: vha_postmix_finish + width-128 Hadamard int8 group-256 quant without intermediate VRAM buffer." },
     { "vha_postmix", RAD_SCH_ARR(kRadSp_227), RAD_SCH_ARR(kRadSo_257), "ERNIE-5.5 low-rank value-head post-attention mixing: out[m, i, d] = sum_j bf16(I[i, j] + v[i] . u[j]) * x[m, j, d] accumulated in f32." },
     { "vha_postmix_finish", RAD_SCH_ARR(kRadSp_227), RAD_SCH_ARR(kRadSo_289), "Second half of the head-range value-head mix: out[m, i, d] = x[m, i, d] + sum_r v[i, r] * part[m, r, d] in f32 over the all-reduced f32 partial." },
     { "vha_postmix_partial", RAD_SCH_ARR(kRadSp_227), RAD_SCH_ARR(kRadSo_288), "First half of the head-range value-head mix: part[m, r, d] = sum_j u[j, r] * x[m, j, d] in f32 over this rank's heads." },

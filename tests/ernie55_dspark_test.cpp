@@ -275,8 +275,46 @@ TEST(ernie55_dspark_trunk_writes_the_taps_after_layers_40_41_42) {
 
 TEST(ernie55_dspark_context_pass_projects_the_taps_into_every_stage_window) {
     MetaKV mk = dspark_meta();
+    /* 1. Default device path: 3-op fused hca_kv_norm_rope_store per stage. */
+    {
+        RadBuilder b;
+        dspark_encs(b);
+        RadBuildCtx ctx = dspark_ctx();
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& m = *ernie55::models[0];
+        rad_kvgroup kvh = 0;
+        REQUIRE(find_kv(b, "kv_dspark", &kvh));
+        auto trunk = kit(b, { 8, 8 }, {});
+        auto cp = context_pass(b, *trunk);
+        auto ctxs = run_passes(b, ernie55::step, { trunk.get(), cp.get() });
+        const RadCtx& c = *ctxs[1];
+        const std::vector<std::string> want_fused = {
+            "had_quant_act_i8g", "gemm_nt_q", "rmsnorm", "had_quant_act_i8g",
+            "gemm_nt_q", "hca_kv_norm_rope_store",
+            "gemm_nt_q", "hca_kv_norm_rope_store",
+            "gemm_nt_q", "hca_kv_norm_rope_store",
+        };
+        CHECK_EQ(join(names_from(b, c)), join(want_fused));
+        for (int s = 0; s < 3; ++s) {
+            const size_t at = 4 + (size_t)s * 2;
+            CHECK_EQ(c.issues[at].op, m.ds.st[s].hca.kv_proj.op);
+            const RecIssue& st = c.issues[at + 1];
+            const RecOp* fop = b.op_of(st.op);
+            CHECK_EQ(st.opd[1].handle, m.ds.st[s].hca.w_kv_norm);
+            CHECK(std::fabs(pflt(fop, "theta") - 8000000.0) < 1e-3);
+            CHECK(param(fop, "yarn_factor") == nullptr);
+            CHECK_EQ(st.opd[2].raw, (void*)cp->b.positions);
+            CHECK_EQ(st.opd[3].raw, (void*)cp->b.kv[kvh - 1].slot_mapping);
+            CHECK_EQ(st.opd[4].kind, (uint8_t)RAD_OPK_KV);
+            CHECK_EQ(st.opd[4].handle, kvh);
+            CHECK_EQ(st.opd[4].offset, (int64_t)(43 + s));
+        }
+        CHECK_PASSES(b, ctxs);
+    }
+    /* 2. Host/unfused fallback when hca_kv_norm_rope_store is not declared. */
     RadBuilder b;
     dspark_encs(b);
+    b.undeclared.insert("hca_kv_norm_rope_store");
     RadBuildCtx ctx = dspark_ctx();
     REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
     const auto& m = *ernie55::models[0];
@@ -368,7 +406,9 @@ TEST(ernie55_dspark_query_pass_runs_three_stages_and_the_walk_in_order) {
             CHECK_EQ(ai.opd[3].offset, (int64_t)(43 + s));     /* the drafter window's layer */
             CHECK(ai.opd[5].raw != nullptr);                     /* its seqused (raw_used) */
             /* The block's K is stored before the attention reads it. */
-            const long store = find_issue(b, c, "kv_store", (size_t)pre);
+            const long store_f = find_issue(b, c, "hca_kv_norm_rope_store", (size_t)pre);
+            const long store = (store_f >= 0 && store_f < at) ? store_f
+                                                              : find_issue(b, c, "kv_store", (size_t)pre);
             CHECK(store >= 0 && store < at);
             const long post = find_issue(b, c, world == 3 ? "ar_mhc_post" : "mhc_post", (size_t)at);
             REQUIRE(post >= 0);

@@ -583,6 +583,17 @@ int emit_partials(RadStream stream, const RadTensor& h, const RadTensor& fn, Out
                                   dim3(800), 0, (const uint16_t*)h.data, (const float*)fn.data, out,
                                   mix, chunk0, (long)h.stride[0], (long)fn.stride[0], rows);
         }
+        if (rows >= 4 && mix == 24 && ((uintptr_t)h.data & 15) == 0 && h.stride[0] % 8 == 0) {
+            constexpr int R = 2;
+            const dim3 grid((unsigned)((rows + R - 1) / R), (unsigned)count);
+            return chain
+                       ? GEN_EMIT(stream, (mhc_partial_lds_kernel<Out, R, r4dchain>), grid,
+                                  dim3(800), 0, (const uint16_t*)h.data, (const float*)fn.data, out,
+                                  mix, chunk0, (long)h.stride[0], (long)fn.stride[0], rows)
+                       : GEN_EMIT(stream, (mhc_partial_lds_kernel<Out, R, GenUnchained>), grid,
+                                  dim3(800), 0, (const uint16_t*)h.data, (const float*)fn.data, out,
+                                  mix, chunk0, (long)h.stride[0], (long)fn.stride[0], rows);
+        }
 #define MHC_VEC(RR, K_)                                                                            \
     do {                                                                                           \
         const long items = (long)count * groups * ((rows + RR - 1) / RR);                          \

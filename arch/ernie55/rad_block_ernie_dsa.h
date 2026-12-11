@@ -117,6 +117,7 @@ struct ErnieDsa {
     rad_op op_q_rope_1 = 0;
     rad_op op_absorb_1 = 0, op_attn_1 = 0, op_expand_1 = 0, op_act_mul_1 = 0, op_gate_hq_1 = 0;
     rad_op op_vha_partial_1 = 0, op_vha_finish_1 = 0, op_part_ar_1 = 0, op_fill_1 = 0;
+    rad_op op_vha_finish_gate_hq = 0, op_vha_finish_gate_hq_1 = 0;
 
     static int64_t plane_rows(const Geom& g) {
         const int64_t c = ((g.max_ctx + kKvBlock - 1) / kKvBlock) * kKvBlock;
@@ -734,6 +735,28 @@ struct ErnieDsa {
                 op_gate_hq_1 = decl_gq(1, 1, w.o_mix_1);
                 if (!op_gate_hq_1) return RAD_E_INVAL;
             }
+            if (!calib_gated && w.gated.g8 == 256 && rad_op_declared(b, "vha_finish_gate_had_quant_i8g") != 0) {
+                if (head_sharded && local_heads * kVHead == v_dim) {
+                    const RadParam ps[] = {
+                        RAD_RANGE("M", lo_w, T), RAD_INT("heads", local_heads), RAD_INT("head_dim", kVHead),
+                        RAD_INT("rank", kVhaRank), RAD_INT("group", 256), RAD_STR("dtype", "bf16")
+                    };
+                    rad_op h = rad_decl_op(b, "vha_finish_gate_had_quant_i8g", ps, 6, &w_v, 1);
+                    if (h && rad_op_resolved(b, h))
+                        op_vha_finish_gate_hq = rw(b, h, { w.v_out, w.part, w.gate },
+                                                   { w.gated.cq(), w.gated.cs() });
+                }
+                if (head_alias && local_heads_1 * kVHead == v_dim) {
+                    const RadParam ps1[] = {
+                        RAD_RANGE("M", 1, 1), RAD_INT("heads", local_heads_1), RAD_INT("head_dim", kVHead),
+                        RAD_INT("rank", kVhaRank), RAD_INT("group", 256), RAD_STR("dtype", "bf16")
+                    };
+                    rad_op h1 = rad_decl_op(b, "vha_finish_gate_had_quant_i8g", ps1, 6, &w_v_1, 1);
+                    if (h1 && rad_op_resolved(b, h1))
+                        op_vha_finish_gate_hq_1 = rw(b, h1, { w.v_out_1, w.part, w.gate },
+                                                     { w.gated.cq(), w.gated.cs() });
+                }
+            }
         } else {
             op_act_mul = rw(b,
                             RAD_OP(b, "act_mul",
@@ -905,36 +928,48 @@ struct ErnieDsa {
                     RAD_W(use_alias ? w_sink_1 : w_sink), brows(lat_b, T));
         RAD_ISSUE_N(ctx, use_alias ? op_expand_1 : op_expand, T, brows(lat_b, T),
                     RAD_W(use_alias ? w_kv_b_1 : w_kv_b), brows(vout_b, T));
+        bool gate_hq_done = false;
         if (use_alias || op_vha_partial) {
             RAD_ISSUE_N(ctx, use_alias ? op_vha_partial_1 : op_vha_partial, T, brows(vout_b, T),
                         RAD_W(use_alias ? w_u_1 : w_u), brows(w.part, T));
             RAD_ISSUE_N(ctx, use_alias ? op_part_ar_1 : op_part_ar,
                         T * kVhaRank * kVHead, brows(w.part, T), RAD_NONE);
-            RAD_ISSUE_N(ctx, use_alias ? op_vha_finish_1 : op_vha_finish, T, brows(vout_b, T),
-                        RAD_W(use_alias ? w_v_1 : w_v), brows(w.part, T), brows(omix_b, T));
+            const rad_op vf_ghq = use_alias ? op_vha_finish_gate_hq_1 : op_vha_finish_gate_hq;
+            if (vf_ghq) {
+                gate_proj.step(ctx, w.c_q, w.gate, T);
+                RAD_ISSUE_N(ctx, vf_ghq, T, brows(vout_b, T), RAD_W(use_alias ? w_v_1 : w_v),
+                            brows(w.part, T), brows(w.gate, T),
+                            brows(w.gated.cq(), T), brows(w.gated.cs(), T));
+                gate_hq_done = true;
+            } else {
+                RAD_ISSUE_N(ctx, use_alias ? op_vha_finish_1 : op_vha_finish, T, brows(vout_b, T),
+                            RAD_W(use_alias ? w_v_1 : w_v), brows(w.part, T), brows(omix_b, T));
+            }
         } else {
             RAD_ISSUE_N(ctx, op_vha, T, brows(vout_b, T), RAD_W(w_u), RAD_W(w_v), brows(omix_b, T));
         }
-        gate_proj.step(ctx, w.c_q, w.gate, T);
-        if (op_gate_hq) {
-            const rad_op gq = use_alias ? op_gate_hq_1 : op_gate_hq;
-            const RadOperand mix = (use_alias || head_sharded) ? brows(omix_b, T)
-                                                               : bcol(omix_b, v_off, v_dim, T);
-            if (calib_gated)
-                RAD_ISSUE_N(ctx, gq, T, brows(w.gate, T), mix, brows(w.gated.cq(), T),
-                            brows(w.gated.cs(), T), brows(w.gated.x, T));
-            else
-                RAD_ISSUE_N(ctx, gq, T, brows(w.gate, T), mix, brows(w.gated.cq(), T),
-                            brows(w.gated.cs(), T));
-        } else {
-            if (use_alias)
-                RAD_ISSUE_N(ctx, op_act_mul_1, T, brows(w.gate, T), brows(omix_b, T),
-                            brows(w.gated.x, T));
-            else
-                RAD_ISSUE_N(ctx, op_act_mul, T, brows(w.gate, T),
-                            head_sharded ? brows(omix_b, T) : bcol(omix_b, v_off, v_dim, T),
-                            brows(w.gated.x, T));
-            gated_quant.step(ctx, T);
+        if (!gate_hq_done) {
+            gate_proj.step(ctx, w.c_q, w.gate, T);
+            if (op_gate_hq) {
+                const rad_op gq = use_alias ? op_gate_hq_1 : op_gate_hq;
+                const RadOperand mix = (use_alias || head_sharded) ? brows(omix_b, T)
+                                                                   : bcol(omix_b, v_off, v_dim, T);
+                if (calib_gated)
+                    RAD_ISSUE_N(ctx, gq, T, brows(w.gate, T), mix, brows(w.gated.cq(), T),
+                                brows(w.gated.cs(), T), brows(w.gated.x, T));
+                else
+                    RAD_ISSUE_N(ctx, gq, T, brows(w.gate, T), mix, brows(w.gated.cq(), T),
+                                brows(w.gated.cs(), T));
+            } else {
+                if (use_alias)
+                    RAD_ISSUE_N(ctx, op_act_mul_1, T, brows(w.gate, T), brows(omix_b, T),
+                                brows(w.gated.x, T));
+                else
+                    RAD_ISSUE_N(ctx, op_act_mul, T, brows(w.gate, T),
+                                head_sharded ? brows(omix_b, T) : bcol(omix_b, v_off, v_dim, T),
+                                brows(w.gated.x, T));
+                gated_quant.step(ctx, T);
+            }
         }
         o_proj.step(ctx, w.gated, w.out, T);
     }

@@ -35,6 +35,11 @@
 extern "C" {
 int r4d_rad_ar_mhc_wide_init(const RadParam*, int, int rank, int world, void** out);
 int r4d_rad_ar_mhc_wide_host_init(const RadParam*, int, int rank, int world, void** out);
+int r4d_rad_hca_kv_norm_rope_store(const RadArgs*, RadStream);
+int r4d_rad_hca_q_norm_rope(const RadArgs*, RadStream);
+int r4d_rad_hca_irope_vha_partial(const RadArgs*, RadStream);
+int r4d_rad_vha_finish_had_quant_i8g(const RadArgs*, RadStream);
+int r4d_rad_vha_finish_gate_had_quant_i8g(const RadArgs*, RadStream);
 }
 
 #include <cstdlib>
@@ -1516,6 +1521,18 @@ static const RadConstraint cMlaProject[] = { C_GE("M", 1),
 static const RadConstraint cVhaPostmixSplit[] = {
     C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64),
     C_GE("head_dim", 1), C_GE("rank", 1), C_LE("rank", 64), C_IN("dtype", "bf16") };
+
+static const RadConstraint cHcaKvNormRopeStore[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_EQ("n", 512), C_GE("block_size", 1), C_IN("dtype", "bf16") };
+static const RadConstraint cHcaQNormRope[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("n_head", 1), C_LE("n_head", 64),
+    C_EQ("head_dim", 512), C_IN("dtype", "bf16") };
+static const RadConstraint cHcaIRopeVhaPartial[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_IN("heads", "16 32"),
+    C_EQ("head_dim", 512), C_EQ("rank", 16), C_IN("dtype", "bf16") };
+static const RadConstraint cVhaFinishHadQuantI8g[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64),
+    C_IN("head_dim", "256 512"), C_EQ("rank", 16), C_EQ("group", 256), C_IN("dtype", "bf16") };
 static const RadConstraint cDsaIndexStore[] = { C_GE("M", 1), C_EQ("n", 128), C_GE("block_size", 1) };
 static const RadConstraint cDsaTokenScore[] = { C_GE("M", 1),
                                                 C_LE("M", 65535),
@@ -2913,6 +2930,31 @@ ROW_DEV_NOTUNE("vha_postmix_finish_bf16", "vha_postmix_finish", "attn",
     "M<=65535, heads<=64, rank<=64, part [M, rank, head_dim] f32",
     "bf16 x/v/out, f32 part read as the world's sum; out may not alias x",
     R4D_PRIO_ONLY, cVhaPostmixSplit, r4d_rad_vha_postmix_finish, nullptr, nullptr, nullptr, r4d_shape_vha_postmix_finish),
+ROW_DEV_NOTUNE("hca_kv_norm_rope_store_bf16", "hca_kv_norm_rope_store", "attn",
+    "ERNIE-5.5 3-op fused KV RMSNorm(512) + GPT-J YaRN RoPE + paged bf16 KV cache store",
+    "M<=65535, n=512, block_size>=1, bf16",
+    "f32 variance and YaRN rotary with exact bf16 RNE boundaries, 1 KiB LDS reuse",
+    R4D_PRIO_ONLY, cHcaKvNormRopeStore, r4d_rad_hca_kv_norm_rope_store, nullptr, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("hca_q_norm_rope_bf16", "hca_q_norm_rope", "attn",
+    "ERNIE-5.5 2-op fused per-head weightless RMSNorm(512) + shared-angle GPT-J YaRN RoPE",
+    "M<=65535, n_head<=64, head_dim=512, bf16",
+    "f32 variance and shared YaRN sincosf per token row, exact bf16 RNE boundary",
+    R4D_PRIO_ONLY, cHcaQNormRope, r4d_rad_hca_q_norm_rope, nullptr, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("hca_irope_vha_partial_bf16", "hca_irope_vha_partial", "attn",
+    "ERNIE-5.5 2-op fused inverse GPT-J YaRN RoPE [448, 512) + VHA postmix partial f32",
+    "M<=65535, heads in {16, 32}, head_dim=512, rank=16, bf16",
+    "in-place bf16 rotary on [448, 512) + f32 partial projection",
+    R4D_PRIO_ONLY, cHcaIRopeVhaPartial, r4d_rad_hca_irope_vha_partial, nullptr, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("vha_finish_had_quant_i8g_256", "vha_finish_had_quant_i8g", "attn",
+    "ERNIE-5.5 HCA 2-op fused VHA postmix finish + width-128 FWHT int8 group-256 quantiser",
+    "M<=65535, heads<=64, head_dim in {256, 512}, rank=16, group=256",
+    "zero-VRAM-intermediate VHA finish + bf16 RNE + wave-register FWHT128 + int8 quant",
+    R4D_PRIO_ONLY, cVhaFinishHadQuantI8g, r4d_rad_vha_finish_had_quant_i8g, nullptr, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("vha_finish_gate_had_quant_i8g_256", "vha_finish_gate_had_quant_i8g", "attn",
+    "ERNIE-5.5 DSA 3-op fused VHA postmix finish + bf16 sigmoid gate mul + FWHT128 int8 group-256 quantiser",
+    "M<=65535, heads<=64, head_dim in {256, 512}, rank=16, group=256",
+    "zero-VRAM-intermediate VHA finish + bf16-rounded sigmoid gate + wave-register FWHT128 + int8 quant",
+    R4D_PRIO_ONLY, cVhaFinishHadQuantI8g, r4d_rad_vha_finish_gate_had_quant_i8g, nullptr, nullptr, nullptr, nullptr),
 ROW_DEV_NOTUNE("hca_compress_bf16", "hca_compress", "attn",
     "HCA KV block compressor: per-block channel softmax pooling, RMSNorm, and GPT-J YaRN RoPE",
     "n in [32, 1024], rot<=n even, bf16 kg/out, f32 ape, f32 or bf16 gain",
@@ -6072,6 +6114,10 @@ extern "C" int rad_kernel_chain(int i) {
         "kv_clip_norm_store_bf16", "kv_clip_norm_store_i8", "qr_l2_clip_bf16",
         "attn_res_mix3_bf16", "attn_res_mix4_bf16",
         "vha_postmix_bf16", "vha_postmix_partial_bf16", "vha_postmix_finish_bf16",
+        "hca_attn_bf16", "dsa_index_store_fp8", "dsa_token_score_fp8",
+        "dsa_token_select_i32", "mla_attn_sparse_bf16", "mla_attn_sparse_i8",
+        "hca_kv_norm_rope_store_bf16", "hca_q_norm_rope_bf16", "hca_irope_vha_partial_bf16",
+        "vha_finish_had_quant_i8g_256", "vha_finish_gate_had_quant_i8g_256",
         "logits_gemm_bf16_cols",
 };
     for (const char* p : kChained)

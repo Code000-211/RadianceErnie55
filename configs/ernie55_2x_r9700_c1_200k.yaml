@@ -1,0 +1,22 @@
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,spechub,libavx,libgeneric
+models:
+  ernie55-u21:
+    model: /path/to/ernie55-u21/ernie55-u21.rad
+    tp: 2
+    max-model-len: 200000
+    max-num-seqs: 1
+    max-num-batched-tokens: 1024
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 112640
+    copyless-residents: true
+    weights-disk-tier: false
+    tp-wire: wht6
+    tp-wire-min-kb: 16
+    prefix-cache-mib: 0
+    prefix-cache-ttl: 0
+    num-speculative-tokens: 7
+    draft-hybrid: on
