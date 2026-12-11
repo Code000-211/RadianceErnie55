@@ -289,7 +289,7 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
                     for (uint32_t j = 0; j < kPTA; ++j) corr[i][j] = 0.0f;
             }
         }
-        if constexpr (!RB && !ROWF) {
+        if constexpr (!RB && !ROWF && !ROWM) {
             float asv[kPTA];
 #pragma unroll
             for (uint32_t j = 0; j < kPTA; ++j)
@@ -324,10 +324,21 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
                             out[i][j][t] = __builtin_fmaf(raw[i][j][t], sb, out[i][j][t]);
                         continue;
                     }
-                    const float sb = ws * as;
+                    if constexpr (ROWF) {
+                        const float sb = ws * as;
 #pragma unroll
-                    for (uint32_t t = 0; t < 8; ++t)
-                        out[i][j][t] = __builtin_fmaf(acc_i32(raw[i][j][t]), sb, out[i][j][t]);
+                        for (uint32_t t = 0; t < 8; ++t)
+                            out[i][j][t] = __builtin_fmaf(acc_i32(raw[i][j][t]), sb, out[i][j][t]);
+                    } else {
+                        float s[8];
+                        const uint32_t d[4] = { w8[i].x, w8[i].y, w8[i].z, w8[i].w };
+#pragma unroll
+                        for (uint32_t t = 0; t < 8; ++t)
+                            s[t] = as * bscale((uint16_t)(d[t / 2] >> (16 * (t % 2))));
+#pragma unroll
+                        for (uint32_t t = 0; t < 8; ++t)
+                            out[i][j][t] = __builtin_fmaf(acc_i32(raw[i][j][t]), s[t], out[i][j][t]);
+                    }
                 }
             }
         }

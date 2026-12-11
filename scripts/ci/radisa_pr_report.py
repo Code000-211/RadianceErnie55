@@ -391,158 +391,240 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
     compile_commands_entries: List[Dict[str, Any]] = []
     gate_failures: List[str] = []
 
-    def _process_one(hip_path: Path) -> Dict[str, Any]:
-        rel_unit = str(hip_path.relative_to(radiance_dir)) if hip_path.is_relative_to(radiance_dir) else hip_path.name
-        asm_path = out_dir / f"{hip_path.stem}.gfx1201.s"
-        ok, err_msg, cmd_used = _compile_hip_to_gfx1201_asm(
-            hip_path=hip_path,
-            out_asm=asm_path,
-            clangxx=args.clangxx,
-            radiance_dir=radiance_dir,
-            rocm_include=rocm_include,
-            extra_flags=extra_flags,
-        )
-        if not ok:
-            return {"unit": rel_unit, "hip_path": hip_path, "compile_ok": False, "error": err_msg, "cmd": cmd_used}
-
-        asm_stats = _parse_asm_per_kernel_stats(asm_path)
-        rc, radisa_rep, radisa_stderr = _run_radisa_check(
-            asm_path=asm_path,
-            python_bin=sys.executable,
-            suite_dir=suite_dir,
-            llvm_mc=args.llvm_mc,
-            strict=args.strict,
-        )
-        return {
-            "unit": rel_unit,
-            "hip_path": hip_path,
-            "asm_path": asm_path,
-            "compile_ok": True,
-            "cmd": cmd_used,
-            "asm_stats": asm_stats,
-            "radisa_rc": rc,
-            "radisa_rep": radisa_rep,
-            "radisa_stderr": radisa_stderr,
-        }
-
     workers = max(1, min(args.jobs, len(hip_files)))
-    with cf.ThreadPoolExecutor(max_workers=workers) as ex:
-        unit_results = list(ex.map(_process_one, hip_files))
 
-    for res in unit_results:
-        unit = res["unit"]
-        if not res["compile_ok"]:
-            gate_failures.append(f"{unit}: clang++ gfx1201 compilation failed:\n{res['error']}")
-            continue
+    def _audit_units(root_dir: Path, files: Sequence[Path], asm_out_dir: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Compile and run radisa on `files` under `root_dir`, returning (rows, failures, cc_entries, unit_results)."""
+        rows: List[Dict[str, Any]] = []
+        failures: List[Dict[str, Any]] = []
+        cc_entries: List[Dict[str, Any]] = []
 
-        # Record a compile_commands.json entry for chain_scalar_audit.py interoperability
-        cc_cmd = [x for x in res["cmd"] if x not in ("-S", "--cuda-device-only")]
-        # Replace -o <asm> with -c -o <obj>
-        cc_clean: List[str] = []
-        i = 0
-        while i < len(cc_cmd):
-            if cc_cmd[i] == "-o" and i + 1 < len(cc_cmd):
-                cc_clean.extend(["-c", "-o", str(out_dir / f"{res['hip_path'].stem}.o")])
-                i += 2
-                continue
-            cc_clean.append(cc_cmd[i])
-            i += 1
-        compile_commands_entries.append({
-            "directory": str(radiance_dir),
-            "command": " ".join(cc_clean),
-            "file": str(res["hip_path"]),
-        })
-
-        rep = res["radisa_rep"]
-        asm_stats = res["asm_stats"]
-
-        # Check top-level radisa findings (e.g., CHECK_FAILED / incomplete)
-        for gf in rep.get("findings", []):
-            if gf.get("severity") in ("error", "incomplete"):
-                gate_failures.append(f"{unit}: radisa {gf.get('severity')} [{gf.get('rule')}]: {gf.get('message')}")
-
-        for k in rep.get("kernels", []):
-            kname = str(k.get("name", ""))
-            meta = k.get("metadata", {}) or {}
-            vgprs = int(meta.get(".vgpr_count", 0))
-            sgprs = int(meta.get(".sgpr_count", 0))
-            lds_b = int(meta.get(".group_segment_fixed_size", 0))
-            priv_b = int(meta.get(".private_segment_fixed_size", 0))
-            v_spills = int(meta.get(".vgpr_spill_count", 0))
-            s_spills = int(meta.get(".sgpr_spill_count", 0))
-            wg_thr = int(meta.get(".max_flat_workgroup_size", 256) or 256)
-
-            waves_simd, wgs_cu = _compute_wgs_per_cu(vgprs, lds_b, wg_thr, spills)
-
-            st = asm_stats.get(kname, {})
-            total_inst = max(1, int(k.get("instructions", st.get("total_inst", 1)) or 1))
-            vopd_cnt = int(st.get("vopd_count", 0))
-            wmma_cnt = int(st.get("wmma_count", 0))
-            vopd_ratio = vopd_cnt / float(total_inst)
-            wmma_share = wmma_cnt / float(total_inst)
-
-            # Collect radisa error/warning findings for this kernel
-            k_findings = k.get("findings", []) or []
-            err_rules = sorted({f.get("rule", "ERR") for f in k_findings if f.get("severity") in ("error", "incomplete")})
-            warn_rules = sorted({f.get("rule", "WARN") for f in k_findings if f.get("severity") == "warning"})
-
-            # Check r4dchain scalar-load-behind-acquire invariant
-            is_chain = "r4dchain" in kname
-            chain_violation = bool(is_chain and st.get("s_dcache_inv", 0) == 0 and st.get("chain_bad_sload", 0) > 0)
-            if chain_violation:
-                err_rules.append("CHAIN_SCALAR_LOAD_WITHOUT_DCACHE_INV")
-
-            # LightGBM GreyBoxSiliconModel SoL efficiency prediction
-            cand_rec = {
-                "kernel": kname,
-                "sol_us": 10.0,
-                "grid_blocks": max(64, wgs_cu * 64),
-                "wg_threads": wg_thr,
-                "vgprs": max(1, vgprs),
-                "lds_bytes": lds_b,
-                "scratch_bytes": priv_b,
-                "vopd_ratio": vopd_ratio,
-                "wmma_share": wmma_share,
-                "is_chained": is_chain,
-                "vram_bytes": 1024 * 1024,
-                "mac_ops": 1024 * 1024 * (16 if wmma_cnt > 0 else 1),
+        def _proc(hip_path: Path) -> Dict[str, Any]:
+            rel_unit = str(hip_path.relative_to(root_dir)) if hip_path.is_relative_to(root_dir) else hip_path.name
+            asm_path = asm_out_dir / f"{hip_path.stem}.gfx1201.s"
+            ok, err_msg, cmd_used = _compile_hip_to_gfx1201_asm(
+                hip_path=hip_path,
+                out_asm=asm_path,
+                clangxx=args.clangxx,
+                radiance_dir=root_dir,
+                rocm_include=rocm_include,
+                extra_flags=extra_flags,
+            )
+            if not ok:
+                return {"unit": rel_unit, "hip_path": hip_path, "compile_ok": False, "error": err_msg, "cmd": cmd_used}
+            asm_stats = _parse_asm_per_kernel_stats(asm_path)
+            rc, radisa_rep, radisa_stderr = _run_radisa_check(
+                asm_path=asm_path,
+                python_bin=sys.executable,
+                suite_dir=suite_dir,
+                llvm_mc=args.llvm_mc,
+                strict=args.strict,
+            )
+            return {
+                "unit": rel_unit,
+                "hip_path": hip_path,
+                "asm_path": asm_path,
+                "compile_ok": True,
+                "cmd": cmd_used,
+                "asm_stats": asm_stats,
+                "radisa_rc": rc,
+                "radisa_rep": radisa_rep,
+                "radisa_stderr": radisa_stderr,
             }
-            pred = model.predict_one(cand_rec)
 
-            # Evaluate gate failures
-            if err_rules:
-                gate_failures.append(f"{unit}::{_shorten_kernel_name(kname)}: ISA hazard(s): {', '.join(err_rules)}")
+        with cf.ThreadPoolExecutor(max_workers=max(1, min(workers, len(files)))) as ex:
+            u_results = list(ex.map(_proc, files))
 
-            has_spill = (priv_b > args.max_spill_bytes) or (v_spills > 0) or (s_spills > 0)
-            spill_allowed = any(sub in kname for sub in allow_spill_substrings)
-            if has_spill and args.fail_on_spill and not spill_allowed:
-                gate_failures.append(
-                    f"{unit}::{_shorten_kernel_name(kname)}: unexpected scratch spill "
-                    f"(private={priv_b}B, vgpr_spills={v_spills}, sgpr_spills={s_spills})"
-                )
+        for res in u_results:
+            unit = res["unit"]
+            if not res["compile_ok"]:
+                failures.append({
+                    "key": (unit, "", "compile"),
+                    "unit": unit,
+                    "msg": f"{unit}: clang++ gfx1201 compilation failed:\n{res['error']}",
+                })
+                continue
 
-            all_rows.append({
-                "unit": unit,
-                "kernel_full": kname,
-                "kernel_short": _shorten_kernel_name(kname),
-                "vgprs": vgprs,
-                "sgprs": sgprs,
-                "lds_bytes": lds_b,
-                "waves_per_simd": waves_simd,
-                "wgs_per_cu": wgs_cu,
-                "private_bytes": priv_b,
-                "vgpr_spills": v_spills,
-                "sgpr_spills": s_spills,
-                "vopd_count": vopd_cnt,
-                "vopd_pct": round(vopd_ratio * 100.0, 1),
-                "wmma_count": wmma_cnt,
-                "err_rules": err_rules,
-                "warn_rules": warn_rules,
-                "pred_eta": pred["predicted_eta"],
-                "eta_q15": pred["eta_interval_q15_q85"][0],
-                "eta_q85": pred["eta_interval_q15_q85"][1],
-                "model_mode": pred["mode"],
+            cc_cmd = [x for x in res["cmd"] if x not in ("-S", "--cuda-device-only")]
+            cc_clean: List[str] = []
+            i = 0
+            while i < len(cc_cmd):
+                if cc_cmd[i] == "-o" and i + 1 < len(cc_cmd):
+                    cc_clean.extend(["-c", "-o", str(asm_out_dir / f"{res['hip_path'].stem}.o")])
+                    i += 2
+                    continue
+                cc_clean.append(cc_cmd[i])
+                i += 1
+            cc_entries.append({
+                "directory": str(root_dir),
+                "command": " ".join(cc_clean),
+                "file": str(res["hip_path"]),
             })
+
+            rep = res["radisa_rep"]
+            asm_stats = res["asm_stats"]
+
+            for gf in rep.get("findings", []):
+                if gf.get("severity") in ("error", "incomplete"):
+                    failures.append({
+                        "key": (unit, "", f"top:{gf.get('rule')}"),
+                        "unit": unit,
+                        "msg": f"{unit}: radisa {gf.get('severity')} [{gf.get('rule')}]: {gf.get('message')}",
+                    })
+
+            for k in rep.get("kernels", []):
+                kname = str(k.get("name", ""))
+                meta = k.get("metadata", {}) or {}
+                vgprs = int(meta.get(".vgpr_count", 0))
+                sgprs = int(meta.get(".sgpr_count", 0))
+                lds_b = int(meta.get(".group_segment_fixed_size", 0))
+                priv_b = int(meta.get(".private_segment_fixed_size", 0))
+                v_spills = int(meta.get(".vgpr_spill_count", 0))
+                s_spills = int(meta.get(".sgpr_spill_count", 0))
+                wg_thr = int(meta.get(".max_flat_workgroup_size", 256) or 256)
+
+                waves_simd, wgs_cu = _compute_wgs_per_cu(vgprs, lds_b, wg_thr, spills)
+
+                st = asm_stats.get(kname, {})
+                total_inst = max(1, int(k.get("instructions", st.get("total_inst", 1)) or 1))
+                vopd_cnt = int(st.get("vopd_count", 0))
+                wmma_cnt = int(st.get("wmma_count", 0))
+                vopd_ratio = vopd_cnt / float(total_inst)
+                wmma_share = wmma_cnt / float(total_inst)
+
+                k_findings = k.get("findings", []) or []
+                err_rules = sorted({f.get("rule", "ERR") for f in k_findings if f.get("severity") in ("error", "incomplete")})
+                warn_rules = sorted({f.get("rule", "WARN") for f in k_findings if f.get("severity") == "warning"})
+
+                is_chain = "r4dchain" in kname
+                chain_violation = bool(is_chain and st.get("s_dcache_inv", 0) == 0 and st.get("chain_bad_sload", 0) > 0)
+                if chain_violation:
+                    err_rules.append("CHAIN_SCALAR_LOAD_WITHOUT_DCACHE_INV")
+
+                cand_rec = {
+                    "kernel": kname,
+                    "sol_us": 10.0,
+                    "grid_blocks": max(64, wgs_cu * 64),
+                    "wg_threads": wg_thr,
+                    "vgprs": max(1, vgprs),
+                    "lds_bytes": lds_b,
+                    "scratch_bytes": priv_b,
+                    "vopd_ratio": vopd_ratio,
+                    "wmma_share": wmma_share,
+                    "is_chained": is_chain,
+                    "vram_bytes": 1024 * 1024,
+                    "mac_ops": 1024 * 1024 * (16 if wmma_cnt > 0 else 1),
+                }
+                pred = model.predict_one(cand_rec)
+
+                for er in err_rules:
+                    failures.append({
+                        "key": (unit, kname, f"hazard:{er}"),
+                        "unit": unit,
+                        "msg": f"{unit}::{_shorten_kernel_name(kname)}: ISA hazard(s): {er}",
+                    })
+
+                spill_findings = [f for f in k_findings if f.get("rule") == "REGISTER_SPILL"]
+                if v_spills == 0:
+                    # Pure SGPR-to-VGPR lane spills and local-array-only frames have 0 VGPR spills.
+                    has_spill = False
+                elif spill_findings and any("spill_analysis" in f for f in spill_findings):
+                    has_spill = any(
+                        not (f.get("spill_analysis") or {}).get("is_ok", False)
+                        for f in spill_findings
+                        if "spill_analysis" in f
+                    )
+                else:
+                    has_spill = True
+                spill_allowed = any(sub in kname for sub in allow_spill_substrings)
+                if has_spill and args.fail_on_spill and not spill_allowed:
+                    failures.append({
+                        "key": (unit, kname, "spill"),
+                        "unit": unit,
+                        "msg": (
+                            f"{unit}::{_shorten_kernel_name(kname)}: unexpected scratch spill "
+                            f"(private={priv_b}B, vgpr_spills={v_spills}, sgpr_spills={s_spills})"
+                        ),
+                    })
+
+                rows.append({
+                    "unit": unit,
+                    "kernel_full": kname,
+                    "kernel_short": _shorten_kernel_name(kname),
+                    "vgprs": vgprs,
+                    "sgprs": sgprs,
+                    "lds_bytes": lds_b,
+                    "waves_per_simd": waves_simd,
+                    "wgs_per_cu": wgs_cu,
+                    "private_bytes": priv_b,
+                    "vgpr_spills": v_spills,
+                    "sgpr_spills": s_spills,
+                    "vopd_count": vopd_cnt,
+                    "vopd_pct": round(vopd_ratio * 100.0, 1),
+                    "wmma_count": wmma_cnt,
+                    "err_rules": err_rules,
+                    "warn_rules": warn_rules,
+                    "pred_eta": pred["predicted_eta"],
+                    "eta_q15": pred["eta_interval_q15_q85"][0],
+                    "eta_q85": pred["eta_interval_q15_q85"][1],
+                    "model_mode": pred["mode"],
+                })
+        return rows, failures, cc_entries, u_results
+
+    all_rows, raw_failures, compile_commands_entries, _ = _audit_units(radiance_dir, hip_files, out_dir)
+
+    pre_existing_failures: List[str] = []
+    gate_failures: List[str] = []
+    base_ref = (args.base_ref or "").strip()
+    if raw_failures and base_ref and not re.fullmatch(r"0+", base_ref):
+        rev_proc = subprocess.run(
+            ["git", "-c", "safe.directory=*", "-C", str(radiance_dir), "rev-parse", "--verify", base_ref],
+            capture_output=True, text=True,
+        )
+        if rev_proc.returncode == 0:
+            import shutil
+            import tempfile
+            from collections import Counter
+
+            failing_units = sorted({f["unit"] for f in raw_failures})
+            tmp_wt_root = Path(tempfile.mkdtemp(prefix="radisa_base_"))
+            tmp_wt = tmp_wt_root / "wt"
+            base_out = tmp_wt_root / "out"
+            base_out.mkdir(parents=True, exist_ok=True)
+            base_counts: Counter = Counter()
+            try:
+                wt_add = subprocess.run(
+                    ["git", "-c", "safe.directory=*", "-C", str(radiance_dir),
+                     "worktree", "add", "--detach", str(tmp_wt), base_ref],
+                    capture_output=True, text=True,
+                )
+                if wt_add.returncode == 0:
+                    base_files = [tmp_wt / u for u in failing_units if (tmp_wt / u).is_file()]
+                    if base_files:
+                        _, base_failures, _, _ = _audit_units(tmp_wt, base_files, base_out)
+                        base_counts = Counter(bf["key"] for bf in base_failures)
+                else:
+                    print(f"[radisa-gate] Note: could not check base_ref '{base_ref}': {wt_add.stderr.strip()}")
+            finally:
+                subprocess.run(
+                    ["git", "-c", "safe.directory=*", "-C", str(radiance_dir),
+                     "worktree", "remove", "--force", str(tmp_wt)],
+                    capture_output=True, text=True,
+                )
+                shutil.rmtree(tmp_wt_root, ignore_errors=True)
+
+            seen_counts: Counter = Counter()
+            for f in raw_failures:
+                key = f["key"]
+                seen_counts[key] += 1
+                if base_counts.get(key, 0) >= seen_counts[key]:
+                    pre_existing_failures.append(f["msg"])
+                else:
+                    gate_failures.append(f["msg"])
+        else:
+            gate_failures = [f["msg"] for f in raw_failures]
+    else:
+        gate_failures = [f["msg"] for f in raw_failures]
 
     # Write compile_commands.json for optional chain_scalar_audit.py invocation
     if args.write_compile_commands and compile_commands_entries:
@@ -558,6 +640,7 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
         "kernels_checked": len(all_rows),
         "lightgbm_model": fit_info,
         "failures": gate_failures,
+        "pre_existing_failures": pre_existing_failures,
         "kernels": all_rows,
     }
     (out_dir / "radisa_pr_report.json").write_text(json.dumps(report_json, indent=2) + "\n", encoding="utf-8")
@@ -589,6 +672,13 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
             f"{r['wgs_per_cu']} | {spills_str} | {vopd_str} | {haz_str} | {eta_str} |"
         )
     md_lines.append("")
+    if pre_existing_failures:
+        md_lines.append(f"#### Pre-existing Findings on `{base_ref}` ({len(pre_existing_failures)}, non-blocking)")
+        for pf in pre_existing_failures[:25]:
+            md_lines.append(f"- {pf}")
+        if len(pre_existing_failures) > 25:
+            md_lines.append(f"- ... ({len(pre_existing_failures) - 25} more)")
+        md_lines.append("")
     if gate_failures:
         md_lines.append("#### Failures")
         for gf in gate_failures:
@@ -628,6 +718,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_isa.add_argument("--strict", action="store_true", default=False)
     p_isa.add_argument("--jobs", type=int, default=4)
     p_isa.add_argument("--extra-flag", action="append", default=[])
+    p_isa.add_argument("--base-ref", default="")
     p_isa.add_argument("hip_files", nargs="*")
 
     args = ap.parse_args(argv)

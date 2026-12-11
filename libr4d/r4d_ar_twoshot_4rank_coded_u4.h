@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include "r4d_common.h"
+#include "r4d_emit.h"
 #include "r4d_ar_arc.h"
 #include "r4d_ar_wide.h"
 #include "r4d_ar_shards.h"
@@ -455,17 +456,18 @@ static void launch_4rank_coded_u4(const long* peer_scratch, const long* peer_fla
   }
 
   hipStream_t st = (hipStream_t)stream_i;
-  if (np > 1) {
-    twoshot_4rank_coded_u4_kernel<true><<<nb, nt, 0, st>>>(
-        (const int4*)inp, peers, (const char*)my_scratch, (unsigned int*)my_flags, (int4*)out,
-        (unsigned int*)seq_ctrs, sh, slot_stride_bytes, base_off, shad_off, b_off, (int)rank,
-        (int)drain, (int)acq, (int)pub, (long long*)gate, (unsigned int*)gate_ctr, np);
-  } else {
-    twoshot_4rank_coded_u4_kernel<false><<<nb, nt, 0, st>>>(
-        (const int4*)inp, peers, (const char*)my_scratch, (unsigned int*)my_flags, (int4*)out,
-        (unsigned int*)seq_ctrs, sh, slot_stride_bytes, base_off, shad_off, b_off, (int)rank,
-        (int)drain, (int)acq, (int)pub, (long long*)gate, (unsigned int*)gate_ctr, 1);
-  }
+  const int rc = (np > 1)
+      ? R4D_EMIT((RadStream)st, twoshot_4rank_coded_u4_kernel<true>, dim3((unsigned)nb),
+                 dim3((unsigned)nt), 0, (const int4*)inp, peers, (const char*)my_scratch,
+                 (unsigned int*)my_flags, (int4*)out, (unsigned int*)seq_ctrs, sh,
+                 slot_stride_bytes, base_off, shad_off, b_off, (int)rank, (int)drain, (int)acq,
+                 (int)pub, (long long*)gate, (unsigned int*)gate_ctr, np)
+      : R4D_EMIT((RadStream)st, twoshot_4rank_coded_u4_kernel<false>, dim3((unsigned)nb),
+                 dim3((unsigned)nt), 0, (const int4*)inp, peers, (const char*)my_scratch,
+                 (unsigned int*)my_flags, (int4*)out, (unsigned int*)seq_ctrs, sh,
+                 slot_stride_bytes, base_off, shad_off, b_off, (int)rank, (int)drain, (int)acq,
+                 (int)pub, (long long*)gate, (unsigned int*)gate_ctr, 1);
+  if (rc != RAD_OK) throw std::runtime_error("coded_u4 ar: hipLaunchKernel failed");
 }
 
 } // namespace r4d_coded4

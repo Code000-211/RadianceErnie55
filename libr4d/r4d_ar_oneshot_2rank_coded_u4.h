@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include "r4d_common.h"
+#include "r4d_emit.h"
 #include "r4d_chain.h"
 #include "r4d_ar_seq.h"
 #include "r4d_ar_arc.h"
@@ -341,19 +342,20 @@ static void launch_2rank_coded_u4(
   if (late_push) drain = 4;
 
   hipStream_t st = (hipStream_t)stream_i;
-  if (chain) {
-    r4d_ar_oneshot_2rank_coded_u4_kernel<r4dchain><<<nb, nt, 0, st>>>(
-        (const int4*)inp, (char*)peer_scratch, (const char*)my_scratch, (int4*)out,
-        (unsigned int*)peer_flags, (unsigned int*)my_flags, (unsigned int*)seq_ctrs,
-        (int)n_groups, (int)n_chunks, slot_stride_bytes, base_off, spill_off, (int)rank,
-        (int)drain, (int)acq, nbw, stage);
-  } else {
-    r4d_ar_oneshot_2rank_coded_u4_kernel<R4dUnchained><<<nb, nt, 0, st>>>(
-        (const int4*)inp, (char*)peer_scratch, (const char*)my_scratch, (int4*)out,
-        (unsigned int*)peer_flags, (unsigned int*)my_flags, (unsigned int*)seq_ctrs,
-        (int)n_groups, (int)n_chunks, slot_stride_bytes, base_off, spill_off, (int)rank,
-        (int)drain, (int)acq, nbw, stage);
-  }
+  const int rc = chain
+      ? R4D_EMIT((RadStream)st, r4d_ar_oneshot_2rank_coded_u4_kernel<r4dchain>,
+                 dim3((unsigned)nb), dim3((unsigned)nt), 0, (const int4*)inp,
+                 (char*)peer_scratch, (const char*)my_scratch, (int4*)out,
+                 (unsigned int*)peer_flags, (unsigned int*)my_flags, (unsigned int*)seq_ctrs,
+                 (int)n_groups, (int)n_chunks, slot_stride_bytes, base_off, spill_off, (int)rank,
+                 (int)drain, (int)acq, nbw, stage)
+      : R4D_EMIT((RadStream)st, r4d_ar_oneshot_2rank_coded_u4_kernel<R4dUnchained>,
+                 dim3((unsigned)nb), dim3((unsigned)nt), 0, (const int4*)inp,
+                 (char*)peer_scratch, (const char*)my_scratch, (int4*)out,
+                 (unsigned int*)peer_flags, (unsigned int*)my_flags, (unsigned int*)seq_ctrs,
+                 (int)n_groups, (int)n_chunks, slot_stride_bytes, base_off, spill_off, (int)rank,
+                 (int)drain, (int)acq, nbw, stage);
+  if (rc != RAD_OK) throw std::runtime_error("coded_u4 2rank ar: hipLaunchKernel failed");
 }
 
 } // namespace r4d_coded2

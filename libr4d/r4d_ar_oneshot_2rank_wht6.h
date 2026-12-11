@@ -37,6 +37,7 @@
 #include "r4d_ar_seq.h"
 #include "r4d_chain.h"
 #include "r4d_common.h"   // r4d_xor_lane
+#include "r4d_emit.h"
 
 #define R4D_AR_SPIN_MAX 4000000000ULL
 #define R4D_AR_MAX_BLOCKS 512
@@ -384,11 +385,16 @@ static void r4d_ar_wht6_launch(int64_t peer_scratch, int64_t my_scratch, int64_t
   const int n_chunks = (n_groups + CHUNK_GROUPS - 1) / CHUNK_GROUPS;
   const int nb = clamp_blocks((int)nblocks, n_chunks);
   const int nt = clamp_threads((int)nthreads);
-#define LF(T) r4d_ar_oneshot_2rank_wht6_kernel<T><<<nb, nt, 0, st>>>( \
-    (const T*)inp, (char*)peer_scratch, (const char*)my_scratch, (char*)loc_pack, (T*)out, \
-    (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n_groups, n_chunks, \
-    (long)slot_stride_bytes, (long)scale_off_bytes, (int)drain, (int)acq, \
-    (unsigned)R4D_AR_MAX_BLOCKS, (long)stage)
+#define LF(T)                                                                               \
+  do {                                                                                      \
+    const int rc = R4D_EMIT((RadStream)st, r4d_ar_oneshot_2rank_wht6_kernel<T>,             \
+        dim3((unsigned)nb), dim3((unsigned)nt), 0,                                          \
+        (const T*)inp, (char*)peer_scratch, (const char*)my_scratch, (char*)loc_pack,       \
+        (T*)out, (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n_groups, \
+        n_chunks, (long)slot_stride_bytes, (long)scale_off_bytes, (int)drain, (int)acq,     \
+        (unsigned)R4D_AR_MAX_BLOCKS, (long)stage);                                          \
+    if (rc != RAD_OK) throw std::runtime_error("pack ar: hipLaunchKernel failed");        \
+  } while (0)
   if (dtype == 0) LF(__hip_bfloat16);
   else LF(__half);
 #undef LF
@@ -652,11 +658,16 @@ static void r4d_ar_wht12_launch(int64_t peer_scratch, int64_t my_scratch, int64_
   if (nt < 64) nt = 64;
   if (nt > 1024) nt = 1024;
   nt &= ~31;
-#define LF12(T, CH_) r4d_ar_oneshot_2rank_wht12_kernel<T, CH_><<<nb, nt, 0, st>>>( \
-    (const T*)inp, (char*)peer_scratch, (const char*)my_scratch, (T*)out, \
-    (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n_groups, n_chunks, \
-    (long)slot_stride_bytes, sc_off_bytes, (int)rank, (int)drain, (int)acq, \
-    (unsigned)R4D_AR_MAX_BLOCKS, (long)stage)
+#define LF12(T, CH_)                                                                     \
+  do {                                                                                   \
+    const int rc = R4D_EMIT((RadStream)st, (r4d_ar_oneshot_2rank_wht12_kernel<T, CH_>),  \
+        dim3((unsigned)nb), dim3((unsigned)nt), 0,                                       \
+        (const T*)inp, (char*)peer_scratch, (const char*)my_scratch, (T*)out,            \
+        (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n_groups,       \
+        n_chunks, (long)slot_stride_bytes, sc_off_bytes, (int)rank, (int)drain, (int)acq,\
+        (unsigned)R4D_AR_MAX_BLOCKS, (long)stage);                                       \
+    if (rc != RAD_OK) throw std::runtime_error("wht12 ar: hipLaunchKernel failed");    \
+  } while (0)
   if (dtype == 0) {
     if (chain) LF12(__hip_bfloat16, r4dchain);
     else LF12(__hip_bfloat16, R4dUnchained);

@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include "r4d_common.h"
+#include "r4d_emit.h"
 #include "r4d_ar_wide.h"
 #include "r4d_ar_shards.h"
 
@@ -396,7 +397,8 @@ __device__ __forceinline__ void dequant12_u3_add(unsigned int w0, unsigned int w
 }
 
 template <typename T, int BITS, bool PIECED>
-__global__ void twoshot_4rank_wht_kernel(
+__global__ __launch_bounds__((BITS == 5 && PIECED) ? 896 : 1024)
+R4D_WAVES((BITS == 5 && PIECED) ? 7 : 8) void twoshot_4rank_wht_kernel(
     const T* __restrict__ in, R4DArWidePeers<char, 3> peers, const char* __restrict__ my_base,
     unsigned int* __restrict__ my_flags, T* __restrict__ out,
     unsigned int* __restrict__ seq_ctrs, ShardOff sh, long slot_stride_bytes,
@@ -1210,15 +1212,15 @@ static void launch_4rank_wht(const long* peer_scratch, const long* peer_flags,
   if (nb < 1) nb = R4D_AR_NB_DESIGN;
   if (nb > sh.sc_max) nb = sh.sc_max;
   if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
-  int nt = (int)nthreads;
-  if (nt < 64) nt = 64;
-  if (nt > 1024) nt = 1024;
-  nt = (nt / 32) * 32;
-
   if (pieces < 1 || pieces > R4D_AR_TS_MAX_PIECES)
     throw std::runtime_error("wht4 ar: pieces out of range");
   const long chunks_a_block = (sh.sc_max + nb - 1) / nb;
   const int np = (int)(pieces < chunks_a_block ? pieces : chunks_a_block);
+  const int max_nt = (BITS == 5 && np > 1) ? 896 : 1024;
+  int nt = (int)nthreads;
+  if (nt < 64) nt = 64;
+  if (nt > max_nt) nt = max_nt;
+  nt = (nt / 32) * 32;
 
   R4DArWidePeers<char, NPEERS> peers{};
   for (int i = 0; i < NPEERS; ++i) {
@@ -1242,10 +1244,14 @@ static void launch_4rank_wht(const long* peer_scratch, const long* peer_flags,
 
   hipStream_t st = (hipStream_t)stream_i;
 #define WHT4_LAUNCH(T, P)                                                                 \
-  twoshot_4rank_wht_kernel<T, BITS, P><<<nb, nt, 0, st>>>(                                \
-      (const T*)inp, peers, (const char*)my_scratch, (unsigned int*)my_flags, (T*)out,    \
-      (unsigned int*)seq_ctrs, sh, slot_stride_bytes, pay_bytes, b_off, (int)rank,        \
-      (int)drain, (int)acq, (int)pub, (long long*)gate, (unsigned int*)gate_ctr, np)
+  do {                                                                                    \
+    const int rc = R4D_EMIT((RadStream)st, (twoshot_4rank_wht_kernel<T, BITS, P>),        \
+        dim3((unsigned)nb), dim3((unsigned)nt), 0,                                        \
+        (const T*)inp, peers, (const char*)my_scratch, (unsigned int*)my_flags, (T*)out,  \
+        (unsigned int*)seq_ctrs, sh, slot_stride_bytes, pay_bytes, b_off, (int)rank,      \
+        (int)drain, (int)acq, (int)pub, (long long*)gate, (unsigned int*)gate_ctr, np);   \
+    if (rc != RAD_OK) throw std::runtime_error("wht4 ar: hipLaunchKernel failed");        \
+  } while (0)
   if (dtype == 0) {
     if (np > 1) WHT4_LAUNCH(__hip_bfloat16, true);
     else        WHT4_LAUNCH(__hip_bfloat16, false);

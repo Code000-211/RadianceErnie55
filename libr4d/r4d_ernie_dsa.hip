@@ -1852,12 +1852,13 @@ extern "C" int r4d_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
     const bool has_rope  = R > 0;
     const bool has_sink  = sinks != nullptr;
     const bool sink_bf16 = sinks && is_bf16(sinks);
+    const bool chain     = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
 
     /* A prefill chunk: one 16/32/48/64-head WMMA workgroup a row (r4d_latent_mqa_wmma.h). */
     const bool kv_ok = i8_kv
         ? r4d_lmqa::aligned4_b(kv->data, (long)kv->stride[0], (long)kv->stride[2])
         : r4d_lmqa::aligned16(kv->data, (long)kv->stride[0], (long)kv->stride[2]);
-    if (M >= 32 && r4d_lmqa::heads_ok(heads) &&
+    if (!chain && M >= 32 && r4d_lmqa::heads_ok(heads) &&
         (long)kv->shape[0] * bs <= INT_MAX &&
         r4d_lmqa::aligned16(q->data, q_r, q_h) && r4d_lmqa::aligned16(out->data, o_r, o_h) &&
         kv_ok && (!has_rope || r4d_lmqa::aligned16(qr->data, qr_r, qr_h))) {
@@ -1915,7 +1916,6 @@ extern "C" int r4d_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
     const dim3 agrid((unsigned)M, (unsigned)((heads + 3) / 4), (unsigned)splits);
     const dim3 mgrid((unsigned)M, (unsigned)((heads + 3) / 4));
 
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
     auto launch = [&](auto kv_t, auto rp, auto hs, auto sb) -> int {
         using K = decltype(kv_t);
         constexpr bool HR = decltype(rp)::value;

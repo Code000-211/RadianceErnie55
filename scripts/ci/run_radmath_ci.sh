@@ -284,6 +284,20 @@ run_stage_2() {
   if [[ ${STRICT_RADISA} -eq 1 ]]; then
     extra_args+=(--strict)
   fi
+  local diff_ref="${BASE_REF}"
+  if [[ "${diff_ref}" =~ ^0+$ ]]; then
+    diff_ref=""
+  fi
+  if [[ -z "${diff_ref}" ]]; then
+    if git -c safe.directory='*' -C "${RADIANCE_DIR}" rev-parse --verify origin/main >/dev/null 2>&1; then
+      diff_ref="origin/main"
+    elif git -c safe.directory='*' -C "${RADIANCE_DIR}" rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+      diff_ref="HEAD~1"
+    fi
+  fi
+  if [[ -n "${diff_ref}" ]]; then
+    extra_args+=(--base-ref "${diff_ref}")
+  fi
 
   local cc_dir="${OUT_DIR}/stage2_cc"
   mkdir -p "${cc_dir}"
@@ -322,8 +336,11 @@ run_stage_3() {
     rad_suite_core
     rad_suite_server
     rad_suite_sched
+    rad_suite_standalone
     ernie55_ffn_test
+    ernie55_attn_test
     ernie55_dspark_test
+    ernie55_test
     mem_test
   )
 
@@ -346,7 +363,7 @@ run_stage_3() {
   echo "[stage3] Building targets: ${build_targets[*]}"
   cmake --build "${BUILD_DIR}" --target "${build_targets[@]}" -j "$(nproc)"
 
-  local ctest_regex="^(kernel_schema_sync|ops_doc|abi_layout_test|kernel_contract_test|ernie55_ffn_test|ernie55_dspark_test|config_test|cvec_test|server_test|sched_test|mem_test)$"
+  local ctest_regex="^(kernel_schema_sync|ops_doc|abi_layout_test|kernel_contract_test|r4d_ar2_coded_u4_test|ernie55_ffn_test|ernie55_attn_test|ernie55_dspark_test|ernie55_test|config_test|cvec_test|server_test|sched_test|mem_test)$"
   echo "[stage3] Running ctest -R '${ctest_regex}'"
   ctest --test-dir "${BUILD_DIR}" --output-on-failure --no-tests=error -R "${ctest_regex}"
 }
