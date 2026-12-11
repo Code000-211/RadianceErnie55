@@ -969,9 +969,11 @@ struct ErnieMoe {
         if (report) moe.route_report(c);
     }
 
-    /* Pipelined prefill piece tail over rows [r0, r0 + n): latent_norm, fc2, add, trunk_ar. */
+    /* Pipelined prefill piece tail over rows [r0, r0 + n): routed MoE latent all-reduce, latent_norm,
+     * fc2, add, trunk_ar. */
     void step_piece_tail(RadCtx* c, int64_t T, int64_t r0, int64_t n) const {
         using S = ErnieFfnShape;
+        if (moe.issues_ar(T, n)) moe.issue_ar(c, r0, n, false);
         ln_nq.step(c, T, w_lnorm, w.lat.x, w.ln, r0, n);
         fc2.step(c, w.ln, w.out, T, r0, n);
         RAD_ISSUE_N(c, op_add, n, brow_slice(w.out, r0, n, S::kEmbd),

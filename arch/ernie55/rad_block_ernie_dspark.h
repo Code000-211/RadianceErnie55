@@ -468,7 +468,8 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
         }
     }
     for (int i = 0; i < kStages; ++i) RAD_ARCH_TRY(declare_stage(b, nm, i));
-    if (!c.calib_history && kStages > 1) st[0].moe.xp_next = &st[1].moe;
+    if (!c.calib_history)
+        for (int i = 0; i + 1 < kStages; ++i) st[i].moe.xp_next = &st[i + 1].moe;
     /* The kv_stores read the window group's block size back once its first op resolved it. */
     if (!g.attn_zero && rad_kv_block_size(b, kv.raw) != ErnieHca::kRawBlock) return RAD_E_INVAL;
     if (c.calib_history) return RAD_OK;
