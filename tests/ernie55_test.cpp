@@ -1393,11 +1393,10 @@ TEST(ernie55_pipe_two_piece_prefill_on_tp2_tp3_tp4_is_lint_clean) {
         for (const RecIssue& is : ctxs[1]->issues) dec_lane1 += (is.lane == 1);
         CHECK(pre_lane1 > 0);
         CHECK_EQ(dec_lane1, 0);
-        /* Every routed layer (42) emits 2 MoE latent all_reduces + 2 trunk all_reduces on lane 1
-         * (= 168); TP3 additionally emits 2*42 + 2 layer-0 attn/dense all_reduces on lane 1 (= 254);
-         * TP4 emits 43 VHA part all_reduces + 1 embed all_reduce on lane 0 (= 44). */
-        const int want_lane1_ar = cs.world == 3 ? 254 : 168;
-        const int want_lane0_ar = cs.world == 4 ? 44 : 1;
+        /* Every routed layer (42) emits 2 MoE latent all_reduces on lane 1 (= 84); TP3 additionally
+         * emits 2*42 + 2 layer-0 attn/dense all_reduces on lane 1 (= 170); embed_ar runs on lane 0 (= 1). */
+        const int want_lane1_ar = cs.world == 3 ? 170 : 84;
+        const int want_lane0_ar = 1;
         CHECK_EQ(pre_lane1_ar, want_lane1_ar);
         CHECK_EQ(pre_lane0_ar, want_lane0_ar);
     }
