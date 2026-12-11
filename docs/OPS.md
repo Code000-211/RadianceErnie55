@@ -504,6 +504,7 @@ MTP, DFlash2, DSpark, LiliCorr and maximal-coupling (`plugin/spechub`) speculati
 |---|---|---|
 | `dflash_markov_greedy` | `M` `steps` `rank` `n_vocab` `anchor_stride`/opt `dtype` | BF16 `logits`, `anchor`, `pred`w, `succ`w → `tile_scores`, `tile_tokens`, `tokens` |
 | `dflash_markov_greedy_f32` | `M` `steps` `rank` `n_vocab` `anchor_stride`/opt `dtype` | F32 `logits`, `anchor`, `pred`w, `succ`w → `tile_scores`, `tile_tokens`, `tokens` |
+| `dspark_walk_topk` | `M`(range) `step` `steps` `top_k` `rank` `n_vocab` `N` `vocab_off`/opt `anchor_stride`/opt `dtype` `form`/opt `succ_sharded`/opt | `logits`, `anchor`, `prev`?, `pred`w, `succ`w, `mm_r`w?, `mm_t`w? → `idx`, `val`, `pairs`? |
 | `dflash_select` | `M` `steps` `top_k` `rank` `n_vocab` `anchor_stride`/opt `dtype` | `cand`, `unary`, `hp`?, `anchor`, `pred`w, `succ`w → `tokens` |
 | `dflash_tree` | `M` `steps` `top_k` `rank` `n_vocab` `anchor_stride`/opt `nodes` `temp`:f64/opt `dtype` | `cand`, `unary`, `hp`?, `anchor`, `pred`w, `succ`w → `tokens`, `parents` |
 | `dflash_conv` | `T` `hidden_size` `taps` `group_size` `NG` `block_size` `dtype` | `x`, `delta`, `base`w → `out` |

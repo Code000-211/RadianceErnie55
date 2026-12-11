@@ -343,6 +343,7 @@ static const RadParamSpec kRadSp_299[] = { RAD_SP_I("M"), RAD_SP_I("frame"), RAD
 static const RadParamSpec kRadSp_300[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("stream"), RAD_SP_F("min_std"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_302[] = { RAD_SP_I("M"), RAD_SP_I("n_fft") };
 static const RadParamSpec kRadSp_301[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head"), RAD_SP_I("rot"), RAD_SP_S("mode"), RAD_SP_S("dtype"), RAD_SP_FO("scale"), RAD_SP_I("max_seqlen") };
+static const RadParamSpec kRadSp_303[] = { RAD_SP_I("M"), RAD_SP_I("step"), RAD_SP_I("steps"), RAD_SP_I("top_k"), RAD_SP_I("rank"), RAD_SP_I("n_vocab"), RAD_SP_I("N"), RAD_SP_IO("vocab_off"), RAD_SP_IO("anchor_stride"), RAD_SP_S("dtype"), RAD_SP_IO("form"), RAD_SP_IO("succ_sharded") };
 
 static const RadOperandSpec kRadSo_0[] = { RAD_SO_IN("a"), RAD_SO_IN("b"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_1[] = { RAD_SO_IO("x"), RAD_SO_IN("a"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
@@ -685,6 +686,7 @@ static const RadOperandSpec kRadSo_335[] = { RAD_SO_IN("x"), RAD_SO_WGT("basis")
 static const RadOperandSpec kRadSo_336[] = { RAD_SO_IN("x"), RAD_SO_IN("seed"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_338[] = { RAD_SO_IN("x"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_337[] = { RAD_SO_IN("q"), RAD_SO_IN("k"), RAD_SO_IN("v"), RAD_SO_IN("cos_sin"), RAD_SO_IN("positions"), RAD_SO_IN("cu_seqlens"), RAD_SO_OUT("out") };
+static const RadOperandSpec kRadSo_339[] = { RAD_SO_IN("logits"), RAD_SO_IN("anchor"), RAD_SO_INO("prev"), RAD_SO_WGT("pred"), RAD_SO_WGT("succ"), RAD_SO_WGTO("mm_r"), RAD_SO_WGTO("mm_t"), RAD_SO_OUT("idx"), RAD_SO_OUT("val"), RAD_SO_OUTO("pairs") };
 
 
 /* ---- radmath Multi-Kernel Fusion device-only op parameter & operand specs ---- */
@@ -820,6 +822,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "dsa_token_score", RAD_SCH_ARR(kRadSp_56), RAD_SCH_ARR(kRadSo_60), "Score causal remote indexer tokens via multi-head FP8 WMMA with ReLU and per-head gates." },
     { "dsa_token_select", RAD_SCH_ARR(kRadSp_57), RAD_SCH_ARR(kRadSo_61), "Deterministic top-topk remote token selection union local sliding window to physical slots." },
     { "dspark_walk_step", RAD_SCH_ARR(kRadSp_58), RAD_SCH_ARR(kRadSo_62), "One step of DSpark's greedy Markov walk over the whole vocabulary, on one rank's vocabulary shard [vocab_off, vocab_off + N): step l's predecessor is the max of step l-1's gathered keys `prev` (16-byte slots, the u64 key first: an f32 [M, 4 * world] plane; the anchor at l = 0), written to tokens[s][l-1]; every column's score logits[s * steps + l][j] + sum_r pred[prev][r] * succ[vocab_off + j][r] (fma, r ascending) is keyed (ordered score bits << 32 | ~id: ties to the lower id, NaN never) and the shard's best max-ed into keys[s] (the u64 of a 16-byte slot, an f32 [M, 4] plane, zeroed before). step = steps only merges the last token. `form` (default 0) picks how a block reads succ (1: through LDS as whole lines); the bits are the same." },
+    { "dspark_walk_topk", RAD_SCH_ARR(kRadSp_303), RAD_SCH_ARR(kRadSo_339), "One step of DSpark's Markov walk returning the top-top_k (<= 8) descending global vocabulary ids `idx`, exact f32 scores `val`, and optional packed [M, top_k, 2] `pairs` over shard [vocab_off, vocab_off + N): predecessor is anchor[s * anchor_stride] at step 0 and prev[s] for step > 0; exact FMA score acc = fma(pred[prev][r], succ[v][r], acc) for r = 0..R-1 plus logits plus optional multimax; -0.0f compares equal to +0.0f on ties (breaking to lower global id) while preserving exact float bits; NaN never chosen; unfilled slots are id -1 and -INFINITY." },
     { "elu", RAD_SCH_ARR(kRadSp_31), RAD_SCH_ARR(kRadSo_2), "y = x >= 0 ? x : expm1(x), alpha 1." },
     { "embed_attn", RAD_SCH_ARR(kRadSp_59), RAD_SCH_ARR(kRadSo_14), "Whole noncausal segments with QK, scaled scores and probabilities rounded to activation dtype." },
     { "embed_lookup", RAD_SCH_ARR(kRadSp_60), RAD_SCH_ARR(kRadSo_63), "A gather from wte[n_vocab, n_embd]. A negative token id writes a zero row (padding); an id at or above n_vocab fails the launch. `mult`, when given, multiplies every gathered row and the product is rounded once to x's dtype (Gemma's sqrt(hidden)); absent it is a plain copy." },

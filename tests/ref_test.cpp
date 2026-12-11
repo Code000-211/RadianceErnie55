@@ -2798,6 +2798,8 @@ TEST(op_vocabulary) {
         "vha_postmix", "vha_postmix_partial", "vha_postmix_finish", "hca_compress", "hca_attn",
         /* ERNIE-5.5 DSA & Sparse MLA ops. */
         "dsa_index_store", "dsa_token_score", "dsa_token_select", "mla_attn_sparse",
+        /* ERNIE-5.5 DSpark coupled walk op. */
+        "dspark_walk_topk",
         /* GPT-OSS: alpha-scaled clamped SwiGLU with +1 up offset, and per-expert MoE bias. */
         "swiglu_oss", "moe_bias_add",
         /* Hy4-Flash ops. */
@@ -14512,6 +14514,10 @@ std::vector<Geo> geometries() {
                                               .d("post_mag", 2.0).s("dtype", "f32")),
         G("swiglu_clamped_had_quant_i8g", "M", 3, a.i("M", R).i("n", 32).d("limit", 0.5).i("group", 16)
                                                    .s("dtype", "f32")),
+        G("dspark_walk_topk", "M", 3, a.i("M", R).i("step", 0).i("steps", 2).i("top_k", 4).i("rank", 32)
+                                       .i("n_vocab", 20).i("N", 10).i("vocab_off", 0)
+                                       .i("anchor_stride", 2).s("dtype", "f32").i("form", 0)
+                                       .i("succ_sharded", 1)),
     };
 }
 #undef G

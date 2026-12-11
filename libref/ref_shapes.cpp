@@ -2416,6 +2416,30 @@ SHAPE_FN(dflash_markov_greedy_f32) {
     return ref_markov_shape(p, n_p, operand, out, RAD_F32, "dflash_markov_greedy_f32");
 }
 
+SHAPE_FN(dspark_walk_topk) {
+    const int64_t M = G("M"), step = G("step"), steps = G("steps"), top_k = G("top_k");
+    const int64_t R = G("rank"), V = G("n_vocab"), N = G("N");
+    const int64_t voff = GD("vocab_off", 0), astr = GD("anchor_stride", 1);
+    const int64_t form = GD("form", 0), succ_sharded = GD("succ_sharded", 0);
+    if (M <= 0 || steps <= 0 || step < 0 || step >= steps || top_k < 1 || top_k > 8 ||
+        R < 32 || R > 512 || (R % 32) != 0 || V <= 0 || N <= 0 || voff < 0 || voff + N > V ||
+        astr < 1 || form < 0 || form > 1 || succ_sharded < 0 || succ_sharded > 1 ||
+        act_dt(p, n_p) != (uint32_t)RAD_F32)
+        return RAD_E_UNSUPPORTED;
+    return Opd()
+        .f32({ M * steps, N })
+        .idx({ (M - 1) * astr + 1 }, V)
+        .idx({ M }, V)
+        .bf16({ V, R })
+        .bf16({ succ_sharded ? N : V, R })
+        .f32({ 4 })
+        .f32({ 4 })
+        .i32({ M, top_k })
+        .f32({ M, top_k })
+        .f32({ M, top_k, 2 })
+        .finish("dspark_walk_topk", operand, out);
+}
+
 /* dflash_select's operands, then `nodes` tokens and parents a sequence. */
 SHAPE_FN(dflash_tree) { return dflash_cand_shape(p, n_p, operand, "dflash_tree", true, out); }
 

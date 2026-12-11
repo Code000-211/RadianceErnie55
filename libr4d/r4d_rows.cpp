@@ -6147,6 +6147,7 @@ extern "C" int rad_kernel_chain(int i) {
         "hca_kv_norm_rope_store_bf16", "hca_q_norm_rope_bf16", "hca_irope_vha_partial_bf16",
         "vha_finish_had_quant_i8g_256", "vha_finish_gate_had_quant_i8g_256",
         "dspark_walk_step_f32",
+        "dspark_walk_topk_f32",
         "logits_gemm_bf16_cols",
 };
     for (const char* p : kChained)

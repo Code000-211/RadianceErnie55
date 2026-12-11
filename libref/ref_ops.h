@@ -374,6 +374,7 @@ REF_OP_DECL(ref_moe_gather_inv);
 REF_OP_DECL(ref_moe_gather_inv_i8g);
 REF_OP_DECL(ref_row_topk);
 REF_OP_DECL(ref_row_topk_merge);
+REF_OP_DECL(ref_dspark_walk_topk);
 REF_OP_DECL(ref_pair_argmax);
 REF_OP_DECL(ref_logit_rerank);
 

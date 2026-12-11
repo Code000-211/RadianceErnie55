@@ -3933,6 +3933,299 @@ static void dspark_walk_case(const Plugin& pl) {
     }
 }
 
+static void dspark_walk_topk_case(const Plugin& pl) {
+    FIND_ROW_OR_RETURN(r, pl, "dspark_walk_topk_f32");
+    const RadKernelInfo* ref_row = find_libref_row("dspark_walk_topk");
+    if (!ref_row || !ref_row->launch) {
+        ok("dspark_walk_topk_f32: libref dspark_walk_topk available", false, "libref row missing");
+        return;
+    }
+
+    const float mm_r_vals[4] = { -1.0f, 1.0f, -2.0f, 2.0f };
+    const float mm_t_vals[4] = { 0.125f, -0.25f, 0.0625f, 0.125f };
+    void* d_mm_r = dalloc(sizeof(mm_r_vals));
+    void* d_mm_t = dalloc(sizeof(mm_t_vals));
+    st_memcpy(d_mm_r, mm_r_vals, sizeof(mm_r_vals), hipMemcpyHostToDevice);
+    st_memcpy(d_mm_t, mm_t_vals, sizeof(mm_t_vals), hipMemcpyHostToDevice);
+
+    auto run_ref = [&](const std::vector<RadTensor>& hts, const std::vector<RadParam>& ps) {
+        RadArgs a{};
+        a.t = hts.data();
+        a.n_t = (int)hts.size();
+        a.p = ps.data();
+        a.n_p = (int)ps.size();
+        a.world_size = 1;
+        return ref_row->launch(&a, nullptr);
+    };
+
+    /* 1. Edge cases: N < top_k (unfilled slots -1 / -INFINITY), -0.0f vs +0.0f tie + NaN skip,
+     * step 0 & step 1, pairs present/absent, form 0/1, succ_sharded 0/1, multimax ON/OFF, chain 0/1. */
+    {
+        const int64_t V = 64, N = 5, voff = 59, R = 64, S = 2, top_k = 8, steps = 3, astride = 3;
+        std::vector<uint16_t> w1((size_t)(V * R), 0), w2((size_t)(V * R), 0);
+        for (int64_t v = 0; v < V; ++v)
+            for (int64_t k = 0; k < R; ++k) {
+                w1[(size_t)(v * R + k)] = h_to_bf16((k < 4) ? ((float)(((v + k) % 5) - 2) * 0.25f) : 0.0f);
+                w2[(size_t)(v * R + k)] = h_to_bf16((k < 4) ? ((float)(((v * 3 + k) % 7) - 3) * 0.125f) : 0.0f);
+            }
+        /* Zero rows for v=60,61 so logits control -0.0f vs +0.0f exact tie & NaN skip. */
+        for (int64_t k = 0; k < R; ++k) {
+            w2[(size_t)(60 * R + k)] = 0;
+            w2[(size_t)(61 * R + k)] = 0;
+        }
+        std::vector<float> lg((size_t)(S * steps * N), 0.25f);
+        lg[(size_t)(0 * steps + 0) * N + 0] = NAN;
+        lg[(size_t)(0 * steps + 0) * N + 1] = -0.0f;  /* v=60: -0.0f */
+        lg[(size_t)(0 * steps + 0) * N + 2] = +0.0f;  /* v=61: +0.0f */
+        lg[(size_t)(0 * steps + 0) * N + 3] = -0.5f;
+        lg[(size_t)(0 * steps + 0) * N + 4] = -1.0f;
+        std::vector<int32_t> anc((size_t)(S * astride), 0), prev((size_t)S, 7);
+        anc[0] = 3;
+        anc[astride] = 19;
+
+        void* d_w1 = dput(w1);
+        void* d_w2 = dput(w2);
+        std::vector<uint16_t> w2_sh(w2.begin() + voff * R, w2.begin() + (voff + N) * R);
+        void* d_w2_sh = dput(w2_sh);
+        void* d_lg = dput(lg);
+        void* d_anc = dput(anc);
+        void* d_prev = dput(prev);
+        void* d_idx = dalloc((size_t)(S * top_k) * 4);
+        void* d_val = dalloc((size_t)(S * top_k) * 4);
+        void* d_pairs = dalloc((size_t)(S * top_k * 2) * 4);
+
+        for (int succ_sharded : { 0, 1 }) {
+            for (bool use_mm : { false, true }) {
+                for (int64_t step : { (int64_t)0, (int64_t)1 }) {
+                    std::vector<int32_t> r_idx((size_t)(S * top_k), -99);
+                    std::vector<float> r_val((size_t)(S * top_k), 99.0f), r_pairs((size_t)(S * top_k * 2), 99.0f);
+                    std::vector<RadTensor> hts = {
+                        T(lg.data(), RAD_F32, { S * steps, N }),
+                        T(anc.data(), RAD_I32, { S * astride }),
+                        T(step > 0 ? prev.data() : nullptr, RAD_I32, { S }),
+                        T(w1.data(), RAD_BF16, { V, R }),
+                        T(succ_sharded ? w2_sh.data() : w2.data(), RAD_BF16, { succ_sharded ? N : V, R }),
+                        T(use_mm ? (void*)mm_r_vals : nullptr, RAD_F32, { 4 }),
+                        T(use_mm ? (void*)mm_t_vals : nullptr, RAD_F32, { 4 }),
+                        T(r_idx.data(), RAD_I32, { S, top_k }),
+                        T(r_val.data(), RAD_F32, { S, top_k }),
+                        T(r_pairs.data(), RAD_F32, { S, top_k, 2 }),
+                    };
+                    if (step == 0) absent(hts[2]);
+                    if (!use_mm) { absent(hts[5]); absent(hts[6]); }
+                    std::vector<RadParam> ps = {
+                        PI("M", S), PI("step", step), PI("steps", steps), PI("top_k", top_k),
+                        PI("rank", R), PI("n_vocab", V), PI("N", N), PI("vocab_off", voff),
+                        PI("anchor_stride", astride), PS("dtype", "f32"),
+                        PI("form", 0), PI("succ_sharded", succ_sharded)
+                    };
+                    if (run_ref(hts, ps) != RAD_OK) {
+                        ok("dspark_walk_topk_f32 edge ref launch", false);
+                        return;
+                    }
+                    for (int form : { 0, 1 }) {
+                        for (int chain : { 0, 1 }) {
+                            std::vector<RadTensor> dts = {
+                                T(d_lg, RAD_F32, { S * steps, N }),
+                                T(d_anc, RAD_I32, { S * astride }),
+                                T(step > 0 ? d_prev : nullptr, RAD_I32, { S }),
+                                T(d_w1, RAD_BF16, { V, R }),
+                                T(succ_sharded ? d_w2_sh : d_w2, RAD_BF16, { succ_sharded ? N : V, R }),
+                                T(use_mm ? d_mm_r : nullptr, RAD_F32, { 4 }),
+                                T(use_mm ? d_mm_t : nullptr, RAD_F32, { 4 }),
+                                T(d_idx, RAD_I32, { S, top_k }),
+                                T(d_val, RAD_F32, { S, top_k }),
+                                T(d_pairs, RAD_F32, { S, top_k, 2 }),
+                            };
+                            if (step == 0) absent(dts[2]);
+                            if (!use_mm) { absent(dts[5]); absent(dts[6]); }
+                            std::vector<RadParam> dps = {
+                                PI("M", S), PI("step", step), PI("steps", steps), PI("top_k", top_k),
+                                PI("rank", R), PI("n_vocab", V), PI("N", N), PI("vocab_off", voff),
+                                PI("anchor_stride", astride), PS("dtype", "f32"),
+                                PI("form", form), PI("succ_sharded", succ_sharded)
+                            };
+                            if (chain) dps.push_back(PI("chain", 1));
+                            st_memset(d_idx, 0x55, (size_t)(S * top_k) * 4);
+                            st_memset(d_val, 0x55, (size_t)(S * top_k) * 4);
+                            st_memset(d_pairs, 0x55, (size_t)(S * top_k * 2) * 4);
+                            const int rc = st_r4d_launch(r, dts, dps);
+                            auto g_idx = dget<int32_t>(d_idx, (size_t)(S * top_k));
+                            auto g_val = dget<float>(d_val, (size_t)(S * top_k));
+                            auto g_pairs = dget<float>(d_pairs, (size_t)(S * top_k * 2));
+                            const bool match = (rc == RAD_OK) &&
+                                std::memcmp(g_idx.data(), r_idx.data(), r_idx.size() * 4) == 0 &&
+                                std::memcmp(g_val.data(), r_val.data(), r_val.size() * 4) == 0 &&
+                                std::memcmp(g_pairs.data(), r_pairs.data(), r_pairs.size() * 4) == 0;
+                            ok(fmt("dspark_walk_topk_f32 edge N<top_k & -0.0/+0.0/NaN step=%lld form=%d sh=%d mm=%d ch=%d",
+                                   (long long)step, form, succ_sharded, (int)use_mm, chain).c_str(), match);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* 2. Real ERNIE-5.5 TP2 geometry: S=1..4, N=65536, R=256, top_k=8, form=0,1, succ_sharded=0,1, mm=0,1, chain=0,1. */
+    {
+        const int64_t V = 131072, N = 65536, voff = 65536, R = 256, top_k = 8, steps = 7, Smax = 4;
+        uint32_t st = 0x51a7beefu;
+        auto rnd = [&]() {
+            st = st * 1664525u + 1013904223u;
+            return ((float)(st >> 8) / 16777216.0f) * 2.0f - 1.0f;
+        };
+        std::vector<uint16_t> w1((size_t)(V * R)), w2((size_t)(V * R));
+        for (auto& x : w1) x = h_to_bf16(rnd() * 0.65f);
+        for (auto& x : w2) x = h_to_bf16(rnd() * 0.65f);
+        std::vector<uint16_t> w2_sh(w2.begin() + voff * R, w2.begin() + (voff + N) * R);
+
+        std::vector<float> lg((size_t)(Smax * steps * N));
+        for (auto& x : lg) x = h_bf16(h_to_bf16(rnd() * 4.0f));
+        /* Cross-block exact ties on top of shard for sequence 0. */
+        for (int64_t step = 0; step < steps; ++step) {
+            const int64_t c0 = 13, c1 = 1029, c2 = 40961;
+            for (int64_t k = 0; k < R; ++k) {
+                w2[(size_t)((voff + c1) * R + k)] = w2[(size_t)((voff + c0) * R + k)];
+                w2[(size_t)((voff + c2) * R + k)] = w2[(size_t)((voff + c0) * R + k)];
+                w2_sh[(size_t)(c1 * R + k)] = w2_sh[(size_t)(c0 * R + k)];
+                w2_sh[(size_t)(c2 * R + k)] = w2_sh[(size_t)(c0 * R + k)];
+            }
+            lg[(size_t)(step * N + c0)] = 42.0f;
+            lg[(size_t)(step * N + c1)] = 42.0f;
+            lg[(size_t)(step * N + c2)] = 42.0f;
+        }
+        std::vector<int32_t> anc((size_t)(Smax * steps), 0);
+        for (int64_t s = 0; s < Smax; ++s) anc[(size_t)(s * steps)] = (int32_t)((s * 7919 + 1234) % V);
+
+        void* d_w1 = dput(w1);
+        void* d_w2 = dput(w2);
+        void* d_w2_sh = dput(w2_sh);
+        void* d_lg = dput(lg);
+        void* d_anc = dput(anc);
+        void* d_prev = dalloc((size_t)Smax * 4);
+        void* d_idx = dalloc((size_t)(Smax * top_k) * 4);
+        void* d_val = dalloc((size_t)(Smax * top_k) * 4);
+        void* d_pairs = dalloc((size_t)(Smax * top_k * 2) * 4);
+        if (!d_w1 || !d_w2 || !d_w2_sh || !d_lg || !d_anc || !d_prev || !d_idx || !d_val || !d_pairs) {
+            ok("dspark_walk_topk_f32 N=65536 alloc", false, "hipMalloc failed");
+            return;
+        }
+
+        for (int64_t S : { (int64_t)1, (int64_t)2, (int64_t)3, (int64_t)4 }) {
+            std::vector<int32_t> h_prev((size_t)S, 0);
+            for (int succ_sharded : { 0, 1 }) {
+                for (bool use_mm : { false, true }) {
+                    for (int64_t step : { (int64_t)0, (int64_t)1 }) {
+                        std::vector<int32_t> r_idx((size_t)(S * top_k), -99);
+                        std::vector<float> r_val((size_t)(S * top_k), 99.0f),
+                                           r_pairs((size_t)(S * top_k * 2), 99.0f);
+                        std::vector<RadTensor> hts = {
+                            T(lg.data(), RAD_F32, { S * steps, N }),
+                            T(anc.data(), RAD_I32, { S * steps }),
+                            T(step > 0 ? h_prev.data() : nullptr, RAD_I32, { S }),
+                            T(w1.data(), RAD_BF16, { V, R }),
+                            T(succ_sharded ? w2_sh.data() : w2.data(), RAD_BF16, { succ_sharded ? N : V, R }),
+                            T(use_mm ? (void*)mm_r_vals : nullptr, RAD_F32, { 4 }),
+                            T(use_mm ? (void*)mm_t_vals : nullptr, RAD_F32, { 4 }),
+                            T(r_idx.data(), RAD_I32, { S, top_k }),
+                            T(r_val.data(), RAD_F32, { S, top_k }),
+                            T(r_pairs.data(), RAD_F32, { S, top_k, 2 }),
+                        };
+                        if (step == 0) absent(hts[2]);
+                        if (!use_mm) { absent(hts[5]); absent(hts[6]); }
+                        std::vector<RadParam> rps = {
+                            PI("M", S), PI("step", step), PI("steps", steps), PI("top_k", top_k),
+                            PI("rank", R), PI("n_vocab", V), PI("N", N), PI("vocab_off", voff),
+                            PI("anchor_stride", steps), PS("dtype", "f32"),
+                            PI("form", 0), PI("succ_sharded", succ_sharded)
+                        };
+                        if (run_ref(hts, rps) != RAD_OK) {
+                            ok("dspark_walk_topk_f32 N=65536 ref launch", false);
+                            return;
+                        }
+                        if (step > 0) dput_into(d_prev, h_prev);
+
+                        for (int form : { 0, 1 }) {
+                            for (int chain : { 0, 1 }) {
+                                std::vector<RadTensor> dts = {
+                                    T(d_lg, RAD_F32, { S * steps, N }),
+                                    T(d_anc, RAD_I32, { S * steps }),
+                                    T(step > 0 ? d_prev : nullptr, RAD_I32, { S }),
+                                    T(d_w1, RAD_BF16, { V, R }),
+                                    T(succ_sharded ? d_w2_sh : d_w2, RAD_BF16, { succ_sharded ? N : V, R }),
+                                    T(use_mm ? d_mm_r : nullptr, RAD_F32, { 4 }),
+                                    T(use_mm ? d_mm_t : nullptr, RAD_F32, { 4 }),
+                                    T(d_idx, RAD_I32, { S, top_k }),
+                                    T(d_val, RAD_F32, { S, top_k }),
+                                    T(d_pairs, RAD_F32, { S, top_k, 2 }),
+                                };
+                                if (step == 0) absent(dts[2]);
+                                if (!use_mm) { absent(dts[5]); absent(dts[6]); }
+                                std::vector<RadParam> dps = {
+                                    PI("M", S), PI("step", step), PI("steps", steps), PI("top_k", top_k),
+                                    PI("rank", R), PI("n_vocab", V), PI("N", N), PI("vocab_off", voff),
+                                    PI("anchor_stride", steps), PS("dtype", "f32"),
+                                    PI("form", form), PI("succ_sharded", succ_sharded)
+                                };
+                                if (chain) dps.push_back(PI("chain", 1));
+                                st_memset(d_idx, 0x55, (size_t)(S * top_k) * 4);
+                                st_memset(d_val, 0x55, (size_t)(S * top_k) * 4);
+                                st_memset(d_pairs, 0x55, (size_t)(S * top_k * 2) * 4);
+                                const int rc = st_r4d_launch(r, dts, dps);
+                                auto g_idx = dget<int32_t>(d_idx, (size_t)(S * top_k));
+                                auto g_val = dget<float>(d_val, (size_t)(S * top_k));
+                                auto g_pairs = dget<float>(d_pairs, (size_t)(S * top_k * 2));
+                                const bool match = (rc == RAD_OK) &&
+                                    std::memcmp(g_idx.data(), r_idx.data(), r_idx.size() * 4) == 0 &&
+                                    std::memcmp(g_val.data(), r_val.data(), r_val.size() * 4) == 0 &&
+                                    std::memcmp(g_pairs.data(), r_pairs.data(), r_pairs.size() * 4) == 0;
+                                ok(fmt("dspark_walk_topk_f32 N=65536 R=256 S=%lld step=%lld form=%d sh=%d mm=%d ch=%d = libref bit-for-bit",
+                                       (long long)S, (long long)step, form, succ_sharded, (int)use_mm, chain).c_str(), match);
+                            }
+                        }
+                        if (step == 0) {
+                            for (int64_t s = 0; s < S; ++s) h_prev[(size_t)s] = r_idx[(size_t)(s * top_k)];
+                        }
+                    }
+                }
+            }
+        }
+
+        /* 3. Warm GPU kernel latency across S=1..4, form=0,1, mm=0,1 at N=65536, R=256, top_k=8. */
+        for (int form : { 0, 1 }) {
+            for (bool use_mm : { false, true }) {
+                for (int64_t S : { (int64_t)1, (int64_t)2, (int64_t)3, (int64_t)4 }) {
+                    std::vector<RadTensor> dts = {
+                        T(d_lg, RAD_F32, { S * steps, N }),
+                        T(d_anc, RAD_I32, { S * steps }),
+                        T(nullptr, RAD_I32, { S }),
+                        T(d_w1, RAD_BF16, { V, R }),
+                        T(d_w2_sh, RAD_BF16, { N, R }),
+                        T(use_mm ? d_mm_r : nullptr, RAD_F32, { 4 }),
+                        T(use_mm ? d_mm_t : nullptr, RAD_F32, { 4 }),
+                        T(d_idx, RAD_I32, { S, top_k }),
+                        T(d_val, RAD_F32, { S, top_k }),
+                        T(d_pairs, RAD_F32, { S, top_k, 2 }),
+                    };
+                    absent(dts[2]);
+                    if (!use_mm) { absent(dts[5]); absent(dts[6]); }
+                    std::vector<RadParam> dps = {
+                        PI("M", S), PI("step", 0), PI("steps", steps), PI("top_k", top_k),
+                        PI("rank", R), PI("n_vocab", V), PI("N", N), PI("vocab_off", voff),
+                        PI("anchor_stride", steps), PS("dtype", "f32"),
+                        PI("form", form), PI("succ_sharded", 1)
+                    };
+                    RadArgs a = make_args(dts, dps, r);
+                    const double us = st_time_us([&](int) { (void)r->launch(&a, (RadStream)nullptr); }, 50, nullptr);
+                    std::printf("  PERF  dspark_walk_topk_f32 one step, form %d, mm %d, shard N %lld R %lld, top_k %lld, %lld sequence(s): %.1f us a launch\n",
+                                form, (int)use_mm, (long long)N, (long long)R, (long long)top_k, (long long)S, us);
+                }
+            }
+        }
+        ok("dspark_walk_topk_f32 timing", true);
+    }
+}
+
 /* --------------------------- the attention with the output gate and quantiser in its merge, vs the pair
  *
  * `attn_decode_gq_h256_gqa12_<kv>` is `attn_decode_h256_gqa12_<kv>` followed by `gate_quant_fp8`
@@ -38796,6 +39089,9 @@ static void device_phase(const Plugin& pl) {
     if (sel("dspark_walk_step_f32")) {
         dspark_walk_case(pl);
         dspark_walk_gather_case(pl, devs);
+    }
+    if (sel("dspark_walk_topk_f32")) {
+        dspark_walk_topk_case(pl);
     }
 
     /* --- GEMM --- */

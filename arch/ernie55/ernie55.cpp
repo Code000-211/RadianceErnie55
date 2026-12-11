@@ -38,6 +38,7 @@
 #include <arch/rad_expert_split.h>
 #include "chat.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -198,6 +199,7 @@ struct Model {
      * 43..45 via RAD_DRAFT_HISTORY): the trunk writes tapped layer means into `taps`. */
     bool draft = false;
     bool draft_calib = false;
+    bool draft_coupling = false;
     bool calib_trunk = false;
     int tap_at[ErnieDspark::kTaps] = {};
     rad_buf taps = 0;
@@ -807,6 +809,22 @@ static int drafter(RadBuilder* b, Model& m) {
     ErnieDspark::Config c{};
     c.base_layer = (int)kLayers;
     c.calib_history = m.draft_calib;
+    c.coupled = !m.draft_calib && m.draft_coupling;
+    if (const char* qt = std::getenv("RADIANCE_ERNIE_DSPARK_QTEMP"); qt && *qt) {
+        char* end = nullptr;
+        const double v = std::strtod(qt, &end);
+        if (end == qt || *end != 0 || !std::isfinite(v) || v <= 0.0) {
+            fprintf(stderr, "radiance: ernie55: RADIANCE_ERNIE_DSPARK_QTEMP='%s' must be a "
+                            "positive finite number\n", qt);
+            return RAD_E_INVAL;
+        }
+        c.q_temp = v;
+    }
+    if (c.coupled && !rad_op_declared(b, "mtp_couple_propose")) {
+        fprintf(stderr, "radiance: ernie55: --draft-coupling on requires spechub "
+                        "(mtp_couple_propose) in --kernels\n");
+        return RAD_E_UNSUPPORTED;
+    }
     RAD_ARCH_TRY(m.ds.declare(b, nm, m.g, c, t));
     /* A checkpoint without model.mtp.* (a container without it was refused in declare, before
      * anything was declared). */
@@ -1147,6 +1165,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     auto& nm = m.nm;
     m.draft = ctx->max_spec > 0;
     m.draft_calib = draft_calib_on;
+    m.draft_coupling = !draft_calib_on && ctx->draft_coupling != 0;
     for (int t = 0; t < ErnieDspark::kTaps; ++t) m.tap_at[t] = tap_at[t];
     RAD_ARCH_TRY(geometry(g, meta, ctx, world));
     {
@@ -1392,7 +1411,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              (long long)m.moe_cfg.n_expert,
              width_split ? ", width-split" : "",
              g.i8_group ? "an IQ8R trunk" : "a block-FP8 trunk",
-             m.draft ? "the bundled DSpark drafter (block 7)" : "no drafter");
+             m.draft ? (m.draft_coupling ? "the bundled DSpark drafter (block 7, coupled)"
+                                         : "the bundled DSpark drafter (block 7)")
+                     : "no drafter");
     return RAD_OK;
 }
 
