@@ -346,7 +346,7 @@ __global__ __launch_bounds__(128) void vha_postmix_wmma(
 
 /* ============================================================================ hca_compress */
 
-template <bool W_BF16, class CH = R4dUnchained>
+template <bool W_BF16>
 __device__ __forceinline__ void hca_compress_body(
     const uint16_t* __restrict__ kg, const float* __restrict__ ape,
     const void* __restrict__ w, const int32_t* __restrict__ page,
@@ -444,11 +444,10 @@ __global__ __launch_bounds__(512) void hca_compress_kernel(
     int n, int ratio, int rot, int rot_off,
     long kg_rs, long ape_rs, long w_ds, long pos_step, long out_ps, long out_pages,
     float eps, float theta, float rscale, RadYarn yarn) {
-    if (CH::on) r4d_chain_wait();
-    hca_compress_body<W_BF16, CH>(kg, ape, w, page, pos, out, n, ratio, rot, rot_off,
-                                  kg_rs, ape_rs, w_ds, pos_step, out_ps, out_pages,
-                                  eps, theta, rscale, yarn);
-    if (CH::on) r4d_chain_done();
+    if constexpr (CH::on) r4d_chain_wait();
+    hca_compress_body<W_BF16>(kg, ape, w, page, pos, out, n, ratio, rot, rot_off, kg_rs, ape_rs,
+                              w_ds, pos_step, out_ps, out_pages, eps, theta, rscale, yarn);
+    if constexpr (CH::on) r4d_chain_done();
 }
 
 /* ============================================================================ hca_attn */
@@ -476,8 +475,8 @@ struct HcaAttnMeta {
     uint16_t*       out;
     /* ratio 0: no compressed entries. anchor 1: a sequence's rows share its first row's window
      * and see up to its last row (a block drafter's non-causal block). */
-    int rows, heads, ratio, window, bs, seqs, splits, anchor;
-    int comp_blocks, raw_blocks;
+    int rows, heads, ratio, window, bs, seqs, splits, anchor, row_off;
+    int comp_blocks, raw_blocks, _pad0;
     long comp_pages, raw_pages;
     long q_r, q_h, o_r, o_h, comp_p, raw_p, raw_t;
     long cbt_r, cbt_c, rbt_r, rbt_c, pos_s, sink_s, used_s;
@@ -509,10 +508,11 @@ __device__ __forceinline__ void attend_hca_body(HcaAttnMeta m) {
     const int split = (int)blockIdx.z;
     if (r >= m.rows || h >= m.heads) return;
 
+    const int gr = r + m.row_off;
     int s = 0;
-    while (s + 1 < m.seqs && m.cu[s + 1] <= r) ++s;
-    const bool valid_seq = (r >= m.cu[s] && r < m.cu[s + 1]);
-    const int pos = valid_seq ? m.pos[(long)r * m.pos_s] : -1;
+    while (s + 1 < m.seqs && m.cu[s + 1] <= gr) ++s;
+    const bool valid_seq = (gr >= m.cu[s] && gr < m.cu[s + 1]);
+    const int pos = valid_seq ? m.pos[(long)gr * m.pos_s] : -1;
     /* A window group's table starts at its first held block: the core's seqused counts from
      * there to the step's end, so first = (the sequence's first row's position + its rows) -
      * seqused (libref/ref_hca.cpp). */
@@ -523,7 +523,7 @@ __device__ __forceinline__ void attend_hca_body(HcaAttnMeta m) {
     /* The lower bound's position (the anchor in block form) and the upper bound's. */
     const int lo_pos = (valid_seq && m.anchor) ? m.pos[(long)m.cu[s] * m.pos_s] : pos;
     const int hi_pos = (valid_seq && m.anchor)
-        ? m.pos[(long)(min(m.cu[s + 1], m.rows) - 1) * m.pos_s] : pos;
+        ? m.pos[(long)(min(m.cu[s + 1], m.row_off + m.rows) - 1) * m.pos_s] : pos;
     const int n_c   = lo_pos >= 0 && m.ratio > 0 ? min((lo_pos + 1) / m.ratio, m.comp_blocks) : 0;
     const int w_lo  = lo_pos >= 0 ? max(max(0, lo_pos - m.window + 1), first) : 0;
     const int w_hi  = lo_pos >= 0 ? min(hi_pos + 1, first + m.raw_blocks * m.bs) : 0;
@@ -536,6 +536,8 @@ __device__ __forceinline__ void attend_hca_body(HcaAttnMeta m) {
     float qv[16];
     load16_bf16(m.q + (long)r * m.q_r + (long)h * m.q_h + lane * 16, qv);
 
+    constexpr float kLog2E = 1.4426950408889634074f;
+    const float scale_l2 = m.scale * kLog2E;
     float max_score = -INFINITY;
     float den       = 0.0f;
     float val[16]   = {};
@@ -555,45 +557,72 @@ __device__ __forceinline__ void attend_hca_body(HcaAttnMeta m) {
         float kv[16];
         load16_bf16(kptr, kv);
         float dot = 0.0f;
+#pragma unroll
         for (int j = 0; j < 16; ++j) dot += qv[j] * kv[j];
-        const float sc = r4d_wave_sum(dot) * m.scale;
+        const float sc = r4d_wave_sum(dot) * scale_l2;
         if (den == 0.0f) {
             max_score = sc;
             den = 1.0f;
+#pragma unroll
             for (int j = 0; j < 16; ++j) val[j] = kv[j];
+        } else if (sc > max_score) {
+            const float alpha = exp2f(max_score - sc);
+            den = den * alpha + 1.0f;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) val[j] = val[j] * alpha + kv[j];
+            max_score = sc;
         } else {
-            const float nm    = fmaxf(max_score, sc);
-            const float alpha = expf(max_score - nm);
-            const float beta  = expf(sc - nm);
-            den = den * alpha + beta;
-            for (int j = 0; j < 16; ++j) val[j] = val[j] * alpha + kv[j] * beta;
-            max_score = nm;
+            const float beta = exp2f(sc - max_score);
+            den += beta;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) val[j] += kv[j] * beta;
         }
     }
 
     if (m.splits == 1) {
         uint16_t* op = m.out + (long)r * m.o_r + (long)h * m.o_h + lane * 16;
+        const bool al16 = (((uintptr_t)op & 15u) == 0u);
         if (den > 0.0f) {
-            const float sk = SINK_BF16
+            const float sk = (SINK_BF16
                 ? bf16_to_f32(((const uint16_t*)m.sinks)[(long)h * m.sink_s])
-                : ((const float*)m.sinks)[(long)h * m.sink_s];
+                : ((const float*)m.sinks)[(long)h * m.sink_s]) * kLog2E;
             const float mx  = fmaxf(max_score, sk);
-            const float wk  = expf(max_score - mx);
-            const float ws  = expf(sk - mx);
-            const float inv = 1.0f / (den * wk + ws);
-            for (int j = 0; j < 16; ++j)
-                op[j] = f32_to_bf16((val[j] * wk) * inv);
+            const float wk  = exp2f(max_score - mx);
+            const float ws  = exp2f(sk - mx);
+            const float inv = wk / (den * wk + ws);
+            if (al16) {
+                uint32_t w[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    w[j] = (uint32_t)f32_to_bf16(val[2 * j] * inv) |
+                           ((uint32_t)f32_to_bf16(val[2 * j + 1] * inv) << 16);
+                }
+                uint4* o4 = (uint4*)op;
+                o4[0] = make_uint4(w[0], w[1], w[2], w[3]);
+                o4[1] = make_uint4(w[4], w[5], w[6], w[7]);
+            } else {
+#pragma unroll
+                for (int j = 0; j < 16; ++j) op[j] = f32_to_bf16(val[j] * inv);
+            }
         } else {
-            for (int j = 0; j < 16; ++j) op[j] = 0;
+            if (al16) {
+                uint4* o4 = (uint4*)op;
+                o4[0] = make_uint4(0u, 0u, 0u, 0u);
+                o4[1] = make_uint4(0u, 0u, 0u, 0u);
+            } else {
+#pragma unroll
+                for (int j = 0; j < 16; ++j) op[j] = 0;
+            }
         }
         return;
     }
 
     float* sp = (float*)m.out_or_scratch +
                 ((long)(r * m.heads + h) * m.splits + split) * kHcaPart;
+#pragma unroll
     for (int j = 0; j < 16; ++j) sp[lane * 16 + j] = val[j];
     if (lane == 0) {
-        sp[kHcaD]     = max_score;
+        sp[kHcaD]     = max_score * 0.6931471805599453094f;
         sp[kHcaD + 1] = den;
     }
 }
@@ -663,7 +692,7 @@ __global__ __launch_bounds__(128) void merge_hca(HcaAttnMeta m) {
 }
 
 /* The prefill form's key list (r4d_latent_mqa_wmma.h): the scalar kernel's compressed blocks
- * then window tokens, `anchor` 0. */
+ * then window tokens, supporting both causal (anchor 0) and block-anchored (anchor 1) forms. */
 struct HcaSrc {
     struct Meta {
         r4d_lmqa::Common c;
@@ -674,20 +703,24 @@ struct HcaSrc {
         const int32_t*   raw_used;
         const int32_t*   pos;
         const int32_t*   cu;
-        int  rows, ratio, window, bs, seqs, comp_blocks, raw_blocks;
+        int  rows, ratio, window, bs, bs_shift, bs_mask, seqs, comp_blocks, raw_blocks, anchor, row_off;
         long comp_pages, raw_pages, comp_p, raw_p, raw_t, cbt_r, cbt_c, rbt_r, rbt_c, pos_s, used_s;
     };
     int s = 0, n_c = 0, w_lo = 0, first = 0;
     __device__ int init(const Meta& m, int r) {
-        while (s + 1 < m.seqs && m.cu[s + 1] <= r) ++s;
-        const bool valid_seq = (r >= m.cu[s] && r < m.cu[s + 1]);
-        const int pos = valid_seq ? m.pos[(long)r * m.pos_s] : -1;
+        const int gr = r + m.row_off;
+        while (s + 1 < m.seqs && m.cu[s + 1] <= gr) ++s;
+        const bool valid_seq = (gr >= m.cu[s] && gr < m.cu[s + 1]);
+        const int pos = valid_seq ? m.pos[(long)gr * m.pos_s] : -1;
         first = (valid_seq && m.raw_used)
             ? m.pos[(long)m.cu[s] * m.pos_s] + (m.cu[s + 1] - m.cu[s]) - m.raw_used[(long)s * m.used_s]
             : 0;
-        n_c = pos >= 0 && m.ratio > 0 ? min((pos + 1) / m.ratio, m.comp_blocks) : 0;
-        w_lo = pos >= 0 ? max(max(0, pos - m.window + 1), first) : 0;
-        const int w_hi = pos >= 0 ? min(pos + 1, first + m.raw_blocks * m.bs) : 0;
+        const int lo_pos = (valid_seq && m.anchor) ? m.pos[(long)m.cu[s] * m.pos_s] : pos;
+        const int hi_pos = (valid_seq && m.anchor)
+            ? m.pos[(long)(min(m.cu[s + 1], m.row_off + m.rows) - 1) * m.pos_s] : pos;
+        n_c = lo_pos >= 0 && m.ratio > 0 ? min((lo_pos + 1) / m.ratio, m.comp_blocks) : 0;
+        w_lo = lo_pos >= 0 ? max(max(0, lo_pos - m.window + 1), first) : 0;
+        const int w_hi = lo_pos >= 0 ? min(hi_pos + 1, first + m.raw_blocks * m.bs) : 0;
         return n_c + max(0, w_hi - w_lo);
     }
     __device__ const uint16_t* key(const Meta& m, int k) const {
@@ -697,11 +730,355 @@ struct HcaSrc {
             return m.comp_kv + p * m.comp_p;
         }
         const int tok = w_lo + (k - n_c) - first;
-        const long p  = (long)m.raw_bt[(long)s * m.rbt_r + (long)(tok / m.bs) * m.rbt_c];
+        const int blk = (m.bs_shift >= 0) ? (tok >> m.bs_shift) : (tok / m.bs);
+        const int off = (m.bs_shift >= 0) ? (tok & m.bs_mask)  : (tok % m.bs);
+        const long p  = (long)m.raw_bt[(long)s * m.rbt_r + (long)blk * m.rbt_c];
         if (p < 0 || p >= m.raw_pages) return nullptr;
-        return m.raw_kv + p * m.raw_p + (long)(tok % m.bs) * m.raw_t;
+        return m.raw_kv + p * m.raw_p + (long)off * m.raw_t;
     }
 };
+
+/* Multi-row WMMA prefill kernel for head-sharded HCA (heads == 16 with QROWS == 4 at TP4, or
+ * heads == 32 with QROWS == 2 at TP2). One 16-wave (512-thread) workgroup processes QROWS
+ * consecutive query rows over the union of their compressed blocks and sliding-window raw keys,
+ * loading and transposing each key tile once into LDS (IPT = 1) and cutting key traffic by up to
+ * 4x at TP4 while raising CU occupancy from 4 waves to 16 waves per CU. Boundary workgroups that
+ * straddle sequences or large position gaps iterate over the distinct sequence groups in [r0, r0+QROWS)
+ * cleanly without divergent barriers. */
+__device__ __forceinline__ bool hca_row_bounds(
+    const HcaSrc::Meta& m, int r, int* s_out, int* first_out, int* nc_out, int* wlo_out,
+    int* whi_out) {
+    if (r >= m.rows) {
+        *s_out = -1; *first_out = 0; *nc_out = 0; *wlo_out = 0; *whi_out = 0;
+        return false;
+    }
+    const int gr = r + m.row_off;
+    int s = 0;
+    while (s + 1 < m.seqs && m.cu[s + 1] <= gr) ++s;
+    if (gr < m.cu[s] || gr >= m.cu[s + 1]) {
+        *s_out = -1; *first_out = 0; *nc_out = 0; *wlo_out = 0; *whi_out = 0;
+        return false;
+    }
+    const int pos = m.pos[(long)gr * m.pos_s];
+    const int first = m.raw_used
+        ? m.pos[(long)m.cu[s] * m.pos_s] + (m.cu[s + 1] - m.cu[s]) - m.raw_used[(long)s * m.used_s]
+        : 0;
+    const int lo_pos = m.anchor ? m.pos[(long)m.cu[s] * m.pos_s] : pos;
+    const int hi_pos = m.anchor
+        ? m.pos[(long)(min(m.cu[s + 1], m.row_off + m.rows) - 1) * m.pos_s] : pos;
+    const int nc  = lo_pos >= 0 && m.ratio > 0 ? min((lo_pos + 1) / m.ratio, m.comp_blocks) : 0;
+    const int wlo = lo_pos >= 0 ? max(max(0, lo_pos - m.window + 1), first) : 0;
+    const int whi = lo_pos >= 0 ? min(hi_pos + 1, first + m.raw_blocks * m.bs) : 0;
+    *s_out = s; *first_out = first; *nc_out = nc; *wlo_out = wlo; *whi_out = max(wlo, whi);
+    return true;
+}
+
+__device__ __forceinline__ const uint16_t* hca_union_key(
+    const HcaSrc::Meta& m, int s, int first, int p_nc, int p_wlo, int total, int k) {
+    if (k < 0 || k >= total) return nullptr;
+    if (k < p_nc) {
+        const long p = (long)m.comp_bt[(long)s * m.cbt_r + (long)k * m.cbt_c];
+        if (p < 0 || p >= m.comp_pages) return nullptr;
+        return m.comp_kv + p * m.comp_p;
+    }
+    const int tok = p_wlo + (k - p_nc) - first;
+    if (tok < 0 || tok >= m.raw_blocks * m.bs) return nullptr;
+    const int blk = (m.bs_shift >= 0) ? (tok >> m.bs_shift) : (tok / m.bs);
+    const int off = (m.bs_shift >= 0) ? (tok & m.bs_mask)  : (tok % m.bs);
+    const long p = (long)m.raw_bt[(long)s * m.rbt_r + (long)blk * m.rbt_c];
+    if (p < 0 || p >= m.raw_pages) return nullptr;
+    return m.raw_kv + p * m.raw_p + (long)off * m.raw_t;
+}
+
+template <int HEADS, int QROWS, int SINK, bool SPLIT = false>
+__device__ __forceinline__ void hca_attn_wmma_multirow_body(
+    HcaSrc::Meta M, float* __restrict__ scratch, int n_splits) {
+    static_assert((HEADS == 16 && QROWS == 4) || (HEADS == 32 && QROWS == 2),
+                  "HEADS * QROWS must equal 64 (16x4 or 32x2)");
+    constexpr int kD = r4d_lmqa::kD, kDQ = r4d_lmqa::kDQ;
+    constexpr int kVS = 32;                   /* 16 f16 keys per dim row, XOR-swizzled (16 KiB) */
+    constexpr int kKS = kD * 2 + 16;          /* 1040 bytes per key row */
+    constexpr int kHPerRow = HEADS / 16;      /* 1 for H=16, 2 for H=32 */
+
+    /* Alias s_k (16.6 KiB) and s_x (16.4 KiB) + swizzled s_vt (16.4 KiB) -> 33.0 KiB total LDS,
+     * fitting 3 workgroups (24 waves/CU) per 128 KiB WGP instead of 2 workgroups (16 waves/CU). */
+    __shared__ union {
+        uint4  s_k[16 * kKS / 16];
+        float4 s_x[16 * 32 * 2];
+    } u_kx;
+    __shared__ uint4  s_vt[kD * kVS / 16];
+    __shared__ int    s_ok[16];
+
+    const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int wg_grp = wave >> 2, sl = wave & 3;
+    const int rg = wg_grp / kHPerRow, hg = wg_grp % kHPerRow;
+    const int n = lane & 15, hh = lane >> 4;
+    const int head = hg * 16 + n;
+    const int r0 = (int)blockIdx.x * QROWS;
+    const int my_r = r0 + rg;
+    const r4d_lmqa::Common& C = M.c;
+
+    int gs[QROWS], gfirst[QROWS], gnc[QROWS], gwlo[QROWS], gwhi[QROWS];
+    bool gvalid[QROWS];
+#pragma unroll
+    for (int g = 0; g < QROWS; ++g)
+        gvalid[g] = hca_row_bounds(M, r0 + g, &gs[g], &gfirst[g], &gnc[g], &gwlo[g], &gwhi[g]);
+
+    const bool my_valid = gvalid[rg];
+    const int my_nc = gnc[rg], my_wlo = gwlo[rg], my_whi = gwhi[rg];
+
+    r4d_lmqa::v8s_t qf[kDQ / 16];
+    if (my_valid) {
+        const uint16_t* qp = C.q + (long)my_r * C.q_r + (long)head * C.q_h + sl * kDQ + 8 * hh;
+#pragma unroll
+        for (int c = 0; c < kDQ / 16; ++c)
+            qf[c] = __builtin_bit_cast(r4d_lmqa::v8s_t, *(const uint4*)(qp + c * 16));
+    } else {
+        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (int c = 0; c < kDQ / 16; ++c) qf[c] = __builtin_bit_cast(r4d_lmqa::v8s_t, z);
+    }
+
+    r4d_lmqa::v8f_t o[kDQ / 16];
+#pragma unroll
+    for (int c = 0; c < kDQ / 16; ++c)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) o[c][e] = 0.0f;
+
+    const float sscale = C.scale * 1.4426950408889634f;
+    float m = -__builtin_inff(), l = 0.0f;
+
+    unsigned char* kb = (unsigned char*)&u_kx;
+    unsigned char* vb = (unsigned char*)s_vt;
+    /* Wave-owned key pair: 16 waves = 8 key pairs x 2 halves of 256 dims (32 lanes x 8 bf16 =
+     * 512 B contiguous coalesced load per key + wave-uniform scalar page-table lookup!). */
+    const int kp  = wave >> 1;
+    const int ch  = (wave & 1) * 32 + lane;
+    const int rot = lane & 3;
+    const int rhi = (lane >> 2) & 1;
+    const int v_phys_hh = hh ^ ((n >> 2) & 1);
+    unsigned* vt_base = (unsigned*)(vb + (ch * 8) * kVS);
+    const unsigned char* va = vb + (sl * kDQ + n) * kVS + v_phys_hh * 16;
+
+    auto pack_bf16_f16 = [](float fa, float fb) __attribute__((always_inline)) -> unsigned {
+        if (fa == fa) fa = __builtin_fminf(__builtin_fmaxf(fa, -65504.0f), 65504.0f);
+        if (fb == fb) fb = __builtin_fminf(__builtin_fmaxf(fb, -65504.0f), 65504.0f);
+        return __builtin_bit_cast(unsigned, __builtin_amdgcn_cvt_pkrtz(fa, fb));
+    };
+
+    unsigned done_mask = 0u;
+    for (;;) {
+        int pick = -1;
+#pragma unroll
+        for (int g = 0; g < QROWS; ++g)
+            if (gvalid[g] && !(done_mask & (1u << g))) { pick = g; break; }
+        if (pick < 0) break;
+
+        const int ps = gs[pick], pfirst = gfirst[pick];
+        int p_nc = gnc[pick], p_wlo = gwlo[pick], p_whi = gwhi[pick];
+        unsigned pass_mask = 1u << pick;
+#pragma unroll
+        for (int g = 0; g < QROWS; ++g) {
+            if (g <= pick || !gvalid[g] || (done_mask & (1u << g)) || gs[g] != ps) continue;
+            const int nlo = min(p_wlo, gwlo[g]);
+            const int nhi = max(p_whi, gwhi[g]);
+            if (nhi - nlo <= M.window + 32) {
+                p_nc = max(p_nc, gnc[g]);
+                p_wlo = nlo;
+                p_whi = nhi;
+                pass_mask |= (1u << g);
+            }
+        }
+        done_mask |= pass_mask;
+        const bool my_active = (pass_mask & (1u << rg)) != 0;
+        const int total = p_nc + max(0, p_whi - p_wlo);
+        const int nkt = total > 0 ? (total + 15) / 16 : 0;
+        const int split = SPLIT ? (int)blockIdx.y : 0;
+        const int kt_lo = SPLIT ? (int)((long)nkt * split / n_splits) : 0;
+        const int kt_hi = SPLIT ? (int)((long)nkt * (split + 1) / n_splits) : nkt;
+
+        r4d_u32x4 pa = {0u, 0u, 0u, 0u}, pb = {0u, 0u, 0u, 0u};
+        bool oka = false, okb = false;
+        auto fetch = [&](int kt) __attribute__((always_inline)) {
+            const int k = kt * 16 + 2 * kp;
+            const uint16_t* ra = hca_union_key(M, ps, pfirst, p_nc, p_wlo, total, k);
+            const uint16_t* rb = hca_union_key(M, ps, pfirst, p_nc, p_wlo, total, k + 1);
+            oka = ra != nullptr;
+            okb = rb != nullptr;
+            pa = ra ? *(const r4d_u32x4*)(ra + ch * 8) : (r4d_u32x4){0u, 0u, 0u, 0u};
+            pb = rb ? *(const r4d_u32x4*)(rb + ch * 8) : (r4d_u32x4){0u, 0u, 0u, 0u};
+        };
+
+        if (kt_lo < kt_hi) fetch(kt_lo);
+        for (int kt = kt_lo; kt < kt_hi; ++kt) {
+            lds_barrier();
+            *(r4d_u32x4*)(kb + (2 * kp) * kKS + ch * 16)     = pa;
+            *(r4d_u32x4*)(kb + (2 * kp + 1) * kKS + ch * 16) = pb;
+            if (ch == 0) {
+                s_ok[2 * kp]     = oka;
+                s_ok[2 * kp + 1] = okb;
+            }
+            {
+                const unsigned ia[4] = {pa[0], pa[1], pa[2], pa[3]};
+                const unsigned ib[4] = {pb[0], pb[1], pb[2], pb[3]};
+                unsigned d[8];
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    d[2 * q]     = pack_bf16_f16(__uint_as_float(ia[q] << 16),
+                                                 __uint_as_float(ib[q] << 16));
+                    d[2 * q + 1] = pack_bf16_f16(__uint_as_float(ia[q] & 0xffff0000u),
+                                                 __uint_as_float(ib[q] & 0xffff0000u));
+                }
+                const int col0 = kp;
+                const int col1 = kp ^ 4;
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    const int idx0 = (t + rot) & 3;
+                    const unsigned lo = (rot == 0) ? d[t]
+                                      : (rot == 1) ? d[(t + 1) & 3]
+                                      : (rot == 2) ? d[(t + 2) & 3]
+                                                   : d[(t + 3) & 3];
+                    const unsigned hi = (rot == 0) ? d[4 + t]
+                                      : (rot == 1) ? d[4 + ((t + 1) & 3)]
+                                      : (rot == 2) ? d[4 + ((t + 2) & 3)]
+                                                   : d[4 + ((t + 3) & 3)];
+                    const int dst_a = (rhi ? (4 + idx0) : idx0) * (kVS / 4) + (rhi ? col1 : col0);
+                    const int dst_b = (rhi ? idx0 : (4 + idx0)) * (kVS / 4) + (rhi ? col0 : col1);
+                    vt_base[dst_a] = rhi ? hi : lo;
+                    vt_base[dst_b] = rhi ? lo : hi;
+                }
+            }
+            lds_barrier();
+            if (kt + 1 < kt_hi) fetch(kt + 1);
+
+            r4d_lmqa::v8f_t sacc;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) sacc[e] = 0.0f;
+            const unsigned char* ka = kb + n * kKS + (sl * kDQ + 8 * hh) * 2;
+#pragma unroll
+            for (int c = 0; c < kDQ / 16; ++c)
+                sacc = r4d_lmqa::lmqa_wmma_bf16(
+                    __builtin_bit_cast(r4d_lmqa::v8s_t, *(const uint4*)(ka + c * 32)), qf[c], sacc);
+            lds_barrier();   /* all waves done with u_kx.s_k before writing u_kx.s_x */
+            u_kx.s_x[(wave * 2 + 0) * 32 + lane] = make_float4(sacc[0], sacc[1], sacc[2], sacc[3]);
+            u_kx.s_x[(wave * 2 + 1) * 32 + lane] = make_float4(sacc[4], sacc[5], sacc[6], sacc[7]);
+            lds_barrier();
+
+            if (!my_active) continue;
+
+            float tot[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float v[8];
+                if (j == sl) {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) v[e] = sacc[e];
+                } else {
+                    const float4 a = u_kx.s_x[((wg_grp * 4 + j) * 2 + 0) * 32 + lane];
+                    const float4 b = u_kx.s_x[((wg_grp * 4 + j) * 2 + 1) * 32 + lane];
+                    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+                    v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+                }
+#pragma unroll
+                for (int e = 0; e < 8; ++e) tot[e] = j == 0 ? v[e] : tot[e] + v[e];
+            }
+
+            float sv[8], mx = -__builtin_inff();
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int k_idx = kt * 16 + 8 * hh + e;
+                bool ok = s_ok[8 * hh + e] != 0;
+                if (ok) {
+                    if (k_idx < p_nc) {
+                        ok = (k_idx < my_nc);
+                    } else {
+                        const int tok = p_wlo + (k_idx - p_nc);
+                        ok = (tok >= my_wlo && tok < my_whi);
+                    }
+                }
+                sv[e] = ok ? tot[e] * sscale : -__builtin_inff();
+                mx = __builtin_fmaxf(mx, sv[e]);
+            }
+            mx = __builtin_fmaxf(mx, r4d_lmqa::lmqa_xor16(mx));
+            const float mn = __builtin_fmaxf(m, mx);
+            const float corr = mn == -__builtin_inff() ? 1.0f : ex2(m - mn);
+            float ps_sum = 0.0f;
+            r4d_lmqa::v8h_t pf;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float pe = sv[e] == -__builtin_inff() ? 0.0f : ex2(sv[e] - mn);
+                pf[e] = (_Float16)pe;
+                ps_sum += (float)pf[e];
+            }
+            l = l * corr + ps_sum;
+            m = mn;
+            if (__builtin_amdgcn_ballot_w32(corr != 1.0f) != 0) {
+#pragma unroll
+                for (int c = 0; c < kDQ / 16; ++c) o[c] *= corr;
+            }
+#pragma unroll
+            for (int c = 0; c < kDQ / 16; ++c)
+                o[c] = r4d_lmqa::lmqa_wmma_f16(
+                    __builtin_bit_cast(r4d_lmqa::v8h_t, *(const uint4*)(va + c * 16 * kVS)), pf, o[c]);
+        }
+    }
+
+    if (!my_valid) return;
+    const float lt = l + r4d_lmqa::lmqa_xor16(l);
+    if constexpr (SPLIT) {
+        const int split = (int)blockIdx.y;
+        float* sp = scratch + ((long)(my_r * HEADS + head) * n_splits + split) * kHcaPart;
+        if (lt > 0.0f) {
+            float* dp = sp + sl * kDQ + 8 * hh;
+#pragma unroll
+            for (int c = 0; c < kDQ / 16; ++c) {
+                *(float2*)(dp + c * 16 + 0) = make_float2(o[c][0], o[c][1]);
+                *(float2*)(dp + c * 16 + 2) = make_float2(o[c][2], o[c][3]);
+                *(float2*)(dp + c * 16 + 4) = make_float2(o[c][4], o[c][5]);
+                *(float2*)(dp + c * 16 + 6) = make_float2(o[c][6], o[c][7]);
+            }
+        }
+        if (sl == 0 && hh == 0) {
+            sp[kHcaD]     = lt > 0.0f ? (m * 0.6931471805599453094f) : -__builtin_inff();
+            sp[kHcaD + 1] = lt;
+        }
+        return;
+    }
+    float w_out = 1.0f, den = lt;
+    if constexpr (SINK != 0) {
+        const float sk = SINK == 2
+            ? bf16_to_f32(((const uint16_t*)C.sinks)[(long)head * C.sk_s])
+            : ((const float*)C.sinks)[(long)head * C.sk_s];
+        const float s2 = sk * 1.4426950408889634f;
+        const float mf = __builtin_fmaxf(m, s2);
+        w_out = ex2(m - mf);
+        den = lt * w_out + ex2(s2 - mf);
+    }
+    const float inv = lt > 0.0f ? w_out / den : 0.0f;
+    uint16_t* op = C.out + (long)my_r * C.o_r + (long)head * C.o_h + sl * kDQ + 8 * hh;
+#pragma unroll
+    for (int c = 0; c < kDQ / 16; ++c)
+        *(uint4*)(op + c * 16) = make_uint4(
+            r4d_lmqa::lmqa_pack_bf16(o[c][0] * inv, o[c][1] * inv),
+            r4d_lmqa::lmqa_pack_bf16(o[c][2] * inv, o[c][3] * inv),
+            r4d_lmqa::lmqa_pack_bf16(o[c][4] * inv, o[c][5] * inv),
+            r4d_lmqa::lmqa_pack_bf16(o[c][6] * inv, o[c][7] * inv));
+}
+
+template <int HEADS, int QROWS, int SINK, class CH = R4dUnchained>
+__global__ __launch_bounds__(512) void hca_attn_wmma_multirow(HcaSrc::Meta M) {
+    if constexpr (CH::on) r4d_chain_wait();
+    hca_attn_wmma_multirow_body<HEADS, QROWS, SINK, false>(M, nullptr, 1);
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+template <int HEADS, int QROWS, class CH = R4dUnchained>
+__global__ __launch_bounds__(512) void hca_attn_wmma_splitk(
+    HcaSrc::Meta M, float* __restrict__ scratch, int n_splits) {
+    if constexpr (CH::on) r4d_chain_wait();
+    hca_attn_wmma_multirow_body<HEADS, QROWS, 0, true>(M, scratch, n_splits);
+    if constexpr (CH::on) r4d_chain_done();
+}
 
 } /* namespace */
 
@@ -785,7 +1162,7 @@ extern "C" int r4d_rad_vha_postmix(const RadArgs* a, RadStream s) {
     return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
 }
 
-/* Split value-head mix across attention ranks: partial outputs f32 for exact world reduce. */
+/* Split value-head mix across attention ranks: partial outputs f32 (exact wire) or bf16. */
 constexpr int kVhaHalf = 16;
 constexpr int kVhaHalfThreads = 256;
 
@@ -810,9 +1187,9 @@ static bool parse_head_mat_f32(const RadTensor* t, long rows, long heads, long d
     return false;
 }
 
-template <class CH = R4dUnchained>
+template <bool PartBF16, class CH = R4dUnchained>
 __global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_partial_kernel(
-    const uint16_t* __restrict__ x, const uint16_t* __restrict__ u, float* __restrict__ part,
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ u, void* __restrict__ part,
     int M, int rows_per_block, int heads, int hd, int rank,
     long x_rs, long x_hs, long u_rs, long u_ds, long p_rs, long p_hs) {
     if (CH::on) r4d_chain_wait();
@@ -839,16 +1216,154 @@ __global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_partial_kernel(
             float acc = 0.0f;
             for (int j = 0; j < heads; ++j)
                 acc += bf16_to_f32(sm_x[j * kVhaHalf + c]) * bf16_to_f32(sm_u[j * rank + k]);
-            part[(long)m * p_rs + (long)k * p_hs + d] = acc;
+            const long po = (long)m * p_rs + (long)k * p_hs + d;
+            if constexpr (PartBF16) ((uint16_t*)part)[po] = f32_to_bf16(acc);
+            else                    ((float*)part)[po]    = acc;
         }
         if (m + 1 < m_end) __syncthreads();
     }
     if (CH::on) r4d_chain_done();
 }
 
-template <class CH = R4dUnchained>
+template <int HEADS, int RANK, bool PartBF16, class CH = R4dUnchained>
+__global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_partial_f32(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ u, void* __restrict__ part,
+    int M, int rows_per_block, int /*heads*/, int hd, int /*rank*/,
+    long x_rs, long x_hs, long u_rs, long u_ds, long p_rs, long p_hs) {
+    if (CH::on) r4d_chain_wait();
+    constexpr int kStr = HEADS + 1;
+    const int m0   = (int)blockIdx.y * rows_per_block;
+    const int col0 = (int)blockIdx.x * kVhaHalf;
+    const int tid  = (int)threadIdx.x;
+    __shared__ float sm_ut[RANK * kStr];
+    __shared__ float sm_x[kVhaHalf * kStr];
+    for (int idx = tid; idx < HEADS * RANK; idx += kVhaHalfThreads) {
+        const int h = idx / RANK, k = idx % RANK;
+        sm_ut[k * kStr + h] = bf16_to_f32(u[(long)h * u_rs + (long)k * u_ds]);
+    }
+    const int m_end = min(M, m0 + rows_per_block);
+    const int n_out = RANK * kVhaHalf;
+    for (int m = m0; m < m_end; ++m) {
+        for (int idx = tid; idx < HEADS * kVhaHalf; idx += kVhaHalfThreads) {
+            const int j = idx / kVhaHalf, c = idx % kVhaHalf, d = col0 + c;
+            sm_x[c * kStr + j] = d < hd ? bf16_to_f32(x[(long)m * x_rs + (long)j * x_hs + d]) : 0.0f;
+        }
+        __syncthreads();
+        for (int idx = tid; idx < n_out; idx += kVhaHalfThreads) {
+            const int k = idx / kVhaHalf, c = idx % kVhaHalf, d = col0 + c;
+            if (d >= hd) continue;
+            const float* xp = sm_x + c * kStr;
+            const float* up = sm_ut + k * kStr;
+            float acc = 0.0f;
+#pragma unroll
+            for (int j = 0; j < HEADS; ++j) acc += xp[j] * up[j];
+            const long po = (long)m * p_rs + (long)k * p_hs + d;
+            if constexpr (PartBF16) ((uint16_t*)part)[po] = f32_to_bf16(acc);
+            else                    ((float*)part)[po]    = acc;
+        }
+        if (m + 1 < m_end) __syncthreads();
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+template <int H, int R, bool PartBF16>
+__global__ __launch_bounds__(128) void vha_postmix_partial_wmma(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ u, void* __restrict__ part,
+    int M, int hd, long x_rs, long x_hs, long u_rs, long u_ds, long p_rs, long p_hs) {
+    static_assert(H == 16 || H == 32 || H == 64, "H must be 16, 32 or 64");
+    static_assert(R == 16 || R == 32, "R must be 16 or 32");
+    constexpr int kHG = H / 16, kRG = R / 16;
+    constexpr int kIt = (4 * H + 127) / 128;
+    const int m0   = (int)blockIdx.y * kVhaWRows;
+    const int col0 = (int)blockIdx.x * kVhaWCols;
+    const int tid  = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int n = lane & 15, hh = lane >> 4;
+    (void)hd;
+
+    __shared__ __align__(16) uint16_t s_ut[R * kVhaWPitch];
+    __shared__ __align__(16) uint16_t s_xt[kVhaWCols * kVhaWPitch];
+
+    for (int idx = tid; idx < H * R; idx += 128) {
+        const int h = idx / R, k = idx % R;
+        s_ut[k * kVhaWPitch + h] = u[(long)h * u_rs + (long)k * u_ds];
+    }
+    __syncthreads();
+
+    vha_v8s uf[kRG][kHG];
+#pragma unroll
+    for (int rc = 0; rc < kRG; ++rc)
+#pragma unroll
+        for (int kc = 0; kc < kHG; ++kc)
+            uf[rc][kc] = __builtin_bit_cast(
+                vha_v8s, *(const uint4*)(s_ut + (rc * 16 + n) * kVhaWPitch + kc * 16 + 8 * hh));
+
+    const int m_end = min(M, m0 + kVhaWRows);
+    uint4 pa[kIt], pb[kIt];
+    auto fetch = [&](int m) __attribute__((always_inline)) {
+#pragma unroll
+        for (int it = 0; it < kIt; ++it) {
+            const int idx = tid + it * 128;
+            if (idx < 4 * H) {
+                const int q = idx & 7, jp = idx >> 3;
+                const uint16_t* xp = x + (long)m * x_rs + (long)(2 * jp) * x_hs + col0 + 8 * q;
+                pa[it] = *(const uint4*)xp;
+                pb[it] = *(const uint4*)(xp + x_hs);
+            }
+        }
+    };
+    if (m0 < m_end) fetch(m0);
+    for (int m = m0; m < m_end; ++m) {
+        __syncthreads();
+#pragma unroll
+        for (int it = 0; it < kIt; ++it) {
+            const int idx = tid + it * 128;
+            if (idx < 4 * H) {
+                const int q = idx & 7, jp = idx >> 3;
+                const unsigned a4[4] = {pa[it].x, pa[it].y, pa[it].z, pa[it].w};
+                const unsigned b4[4] = {pb[it].x, pb[it].y, pb[it].z, pb[it].w};
+                unsigned* col = (unsigned*)s_xt + (8 * q) * (kVhaWPitch / 2) + jp;
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    col[(2 * w) * (kVhaWPitch / 2)]     = (a4[w] & 0xffffu) | (b4[w] << 16);
+                    col[(2 * w + 1) * (kVhaWPitch / 2)] = (a4[w] >> 16) | (b4[w] & 0xffff0000u);
+                }
+            }
+        }
+        __syncthreads();
+        if (m + 1 < m_end) fetch(m + 1);
+
+        vha_v8s xf[kHG];
+#pragma unroll
+        for (int kc = 0; kc < kHG; ++kc)
+            xf[kc] = __builtin_bit_cast(
+                vha_v8s, *(const uint4*)(s_xt + (wave * 16 + n) * kVhaWPitch + kc * 16 + 8 * hh));
+#pragma unroll
+        for (int rc = 0; rc < kRG; ++rc) {
+            vha_v8f acc;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
+#pragma unroll
+            for (int kc = 0; kc < kHG; ++kc)
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(xf[kc], uf[rc][kc], acc);
+            const long po = (long)m * p_rs + (long)(rc * 16 + n) * p_hs + col0 + wave * 16 + 8 * hh;
+            if constexpr (PartBF16) {
+                *(uint4*)((uint16_t*)part + po) = make_uint4(
+                    (unsigned)f32_to_bf16(acc[0]) | (unsigned)f32_to_bf16(acc[1]) << 16,
+                    (unsigned)f32_to_bf16(acc[2]) | (unsigned)f32_to_bf16(acc[3]) << 16,
+                    (unsigned)f32_to_bf16(acc[4]) | (unsigned)f32_to_bf16(acc[5]) << 16,
+                    (unsigned)f32_to_bf16(acc[6]) | (unsigned)f32_to_bf16(acc[7]) << 16);
+            } else {
+                float4* fp = (float4*)((float*)part + po);
+                fp[0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+                fp[1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
+            }
+        }
+    }
+}
+
+template <bool PartBF16, class CH = R4dUnchained>
 __global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_finish_kernel(
-    const uint16_t* __restrict__ x, const uint16_t* __restrict__ v, const float* __restrict__ part,
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ v, const void* __restrict__ part,
     uint16_t* __restrict__ out, int M, int rows_per_block, int heads, int hd, int rank,
     long x_rs, long x_hs, long v_rs, long v_ds, long p_rs, long p_hs, long o_rs, long o_hs) {
     if (CH::on) r4d_chain_wait();
@@ -866,7 +1381,13 @@ __global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_finish_kernel(
     for (int m = m0; m < m_end; ++m) {
         for (int idx = tid; idx < rank * kVhaHalf; idx += kVhaHalfThreads) {
             const int k = idx / kVhaHalf, c = idx % kVhaHalf, d = col0 + c;
-            sm_p[idx] = d < hd ? part[(long)m * p_rs + (long)k * p_hs + d] : 0.0f;
+            if (d < hd) {
+                const long po = (long)m * p_rs + (long)k * p_hs + d;
+                sm_p[idx] = PartBF16 ? bf16_to_f32(((const uint16_t*)part)[po])
+                                     : ((const float*)part)[po];
+            } else {
+                sm_p[idx] = 0.0f;
+            }
         }
         __syncthreads();
         for (int idx = tid; idx < n_out; idx += kVhaHalfThreads) {
@@ -883,76 +1404,44 @@ __global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_finish_kernel(
     if (CH::on) r4d_chain_done();
 }
 
-template <int HEADS, int RANK, class CH = R4dUnchained>
-__global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_partial_f32(
-    const uint16_t* __restrict__ x, const uint16_t* __restrict__ u, float* __restrict__ part,
-    int M, int rows_per_block, int hd,
-    long x_rs, long x_hs, long u_rs, long u_ds, long p_rs, long p_hs) {
-    if (CH::on) r4d_chain_wait();
-    constexpr int kStride = 17;
-    const int m0   = (int)blockIdx.y * rows_per_block;
-    const int col0 = (int)blockIdx.x * kVhaHalf;
-    const int tid  = (int)threadIdx.x;
-    __shared__ float sm_x[HEADS * kStride];
-    __shared__ float sm_u[HEADS * kStride];
-    for (int idx = tid; idx < HEADS * RANK; idx += kVhaHalfThreads) {
-        const int h = idx / RANK, k = idx % RANK;
-        sm_u[h * kStride + k] = bf16_to_f32(u[(long)h * u_rs + (long)k * u_ds]);
-    }
-    const int m_end = min(M, m0 + rows_per_block);
-    constexpr int n_out = RANK * kVhaHalf;
-    for (int m = m0; m < m_end; ++m) {
-        for (int idx = tid; idx < HEADS * kVhaHalf; idx += kVhaHalfThreads) {
-            const int j = idx / kVhaHalf, c = idx % kVhaHalf, d = col0 + c;
-            sm_x[j * kStride + c] = d < hd ? bf16_to_f32(x[(long)m * x_rs + (long)j * x_hs + d]) : 0.0f;
-        }
-        __syncthreads();
-        for (int idx = tid; idx < n_out; idx += kVhaHalfThreads) {
-            const int k = idx / kVhaHalf, c = idx % kVhaHalf, d = col0 + c;
-            if (d >= hd) continue;
-            float acc = 0.0f;
-#pragma unroll
-            for (int j = 0; j < HEADS; ++j)
-                acc += sm_x[j * kStride + c] * sm_u[j * kStride + k];
-            part[(long)m * p_rs + (long)k * p_hs + d] = acc;
-        }
-        if (m + 1 < m_end) __syncthreads();
-    }
-    if (CH::on) r4d_chain_done();
-}
-
-template <int HEADS, int RANK, class CH = R4dUnchained>
+template <int HEADS, int RANK, bool PartBF16, class CH = R4dUnchained>
 __global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_finish_f32(
-    const uint16_t* __restrict__ x, const uint16_t* __restrict__ v, const float* __restrict__ part,
-    uint16_t* __restrict__ out, int M, int rows_per_block, int hd,
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ v, const void* __restrict__ part,
+    uint16_t* __restrict__ out, int M, int rows_per_block, int /*heads*/, int hd, int /*rank*/,
     long x_rs, long x_hs, long v_rs, long v_ds, long p_rs, long p_hs, long o_rs, long o_hs) {
     if (CH::on) r4d_chain_wait();
-    constexpr int kStride = 17;
+    constexpr int kStr = RANK + 1;
     const int m0   = (int)blockIdx.y * rows_per_block;
     const int col0 = (int)blockIdx.x * kVhaHalf;
     const int tid  = (int)threadIdx.x;
-    __shared__ float sm_p[RANK * kStride];
-    __shared__ float sm_v[HEADS * kStride];
+    __shared__ float sm_v[HEADS * kStr];
+    __shared__ float sm_p[kVhaHalf * kStr];
     for (int idx = tid; idx < HEADS * RANK; idx += kVhaHalfThreads) {
         const int h = idx / RANK, k = idx % RANK;
-        sm_v[h * kStride + k] = bf16_to_f32(v[(long)h * v_rs + (long)k * v_ds]);
+        sm_v[h * kStr + k] = bf16_to_f32(v[(long)h * v_rs + (long)k * v_ds]);
     }
     const int m_end = min(M, m0 + rows_per_block);
-    constexpr int n_out = HEADS * kVhaHalf;
+    const int n_out = HEADS * kVhaHalf;
     for (int m = m0; m < m_end; ++m) {
         for (int idx = tid; idx < RANK * kVhaHalf; idx += kVhaHalfThreads) {
             const int k = idx / kVhaHalf, c = idx % kVhaHalf, d = col0 + c;
-            sm_p[k * kStride + c] = d < hd ? part[(long)m * p_rs + (long)k * p_hs + d] : 0.0f;
+            if (d < hd) {
+                const long po = (long)m * p_rs + (long)k * p_hs + d;
+                sm_p[c * kStr + k] = PartBF16 ? bf16_to_f32(((const uint16_t*)part)[po])
+                                              : ((const float*)part)[po];
+            } else {
+                sm_p[c * kStr + k] = 0.0f;
+            }
         }
         __syncthreads();
         for (int idx = tid; idx < n_out; idx += kVhaHalfThreads) {
             const int i = idx / kVhaHalf, c = idx % kVhaHalf, d = col0 + c;
             if (d >= hd) continue;
             float acc = bf16_to_f32(x[(long)m * x_rs + (long)i * x_hs + d]);
-            const float* vp = sm_v + i * kStride;
+            const float* vp = sm_v + i * kStr;
+            const float* pp = sm_p + c * kStr;
 #pragma unroll
-            for (int k = 0; k < RANK; ++k)
-                acc += vp[k] * sm_p[k * kStride + c];
+            for (int k = 0; k < RANK; ++k) acc += vp[k] * pp[k];
             out[(long)m * o_rs + (long)i * o_hs + d] = f32_to_bf16(acc);
         }
         if (m + 1 < m_end) __syncthreads();
@@ -960,10 +1449,6 @@ __global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_finish_f32(
     if (CH::on) r4d_chain_done();
 }
 
-/* Prefill WMMA forms (`M >= kVhaWmmaMinRows`, `TP=2` H=32 and `TP=4` H=16, `rank = 16`, `hd % 64 == 0`):
- *   - `vha_postmix_partial_wmma<H>`: BF16 x BF16 -> FP32 on `v_wmma_f32_16x16x16_bf16`.
- *   - `vha_postmix_finish_wmma<H>`: exact Ozaki-BF16x3 decomposition (`p = p0 + p1 + p2` across all 24 bits of
- *     normal FP32 `part`) accumulated smallest-to-largest (`p2 -> p1 -> p0`) on `v_wmma_f32_16x16x16_bf16`. */
 __device__ __forceinline__ void vha_ozaki_bf16x3_pair(
     float va, float vb, unsigned& p0, unsigned& p1, unsigned& p2) {
     const uint16_t a0 = f32_to_bf16(va);
@@ -985,186 +1470,161 @@ __device__ __forceinline__ void vha_ozaki_bf16x3_pair(
     p2 = (unsigned)a2 | ((unsigned)b2 << 16);
 }
 
-template <int H>
-__global__ __launch_bounds__(128) void vha_postmix_partial_wmma(
-    const uint16_t* __restrict__ x,
-    const uint16_t* __restrict__ u,
-    float* __restrict__ part,
-    int M,
-    long x_rs,
-    long x_hs,
-    long u_rs,
-    long u_ds,
-    long p_rs,
-    long p_hs) {
-    static_assert(H == 16 || H == 32, "H must be 16 or 32");
-    constexpr int kHG = H / 16;
-    constexpr int kPitch = 40;
-
-    __shared__ __align__(16) uint16_t s_ut[16 * kPitch];
-    __shared__ __align__(16) uint16_t s_xt[kVhaWCols * kPitch];
-
+template <int H, int R, bool PartBF16>
+__global__ __launch_bounds__(128) void vha_postmix_finish_wmma(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ v, const void* __restrict__ part,
+    uint16_t* __restrict__ out, int M, int hd,
+    long x_rs, long x_hs, long v_rs, long v_ds, long p_rs, long p_hs, long o_rs, long o_hs) {
+    static_assert(H == 16 || H == 32 || H == 64, "H must be 16, 32 or 64");
+    static_assert(R == 16 || R == 32, "R must be 16 or 32");
+    constexpr int kHG = H / 16, kRG = R / 16;
+    constexpr int kItB = (4 * R + 127) / 128;
+    constexpr int kItF = (8 * R + 127) / 128;
+    constexpr int kLimbs = PartBF16 ? 1 : 3;
     const int m0   = (int)blockIdx.y * kVhaWRows;
     const int col0 = (int)blockIdx.x * kVhaWCols;
-    const int tid  = (int)threadIdx.x;
-    const int lane = tid & 31, wave = tid >> 5;
-    const int n    = lane & 15, hh = lane >> 4;
+    const int tid  = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int n = lane & 15, hh = lane >> 4;
+    (void)hd;
 
-    for (int idx = tid; idx < H * 16; idx += 128) {
-        const int j = idx >> 4, k = idx & 15;
-        s_ut[k * kPitch + j] = u[(long)j * u_rs + (long)k * u_ds];
+    __shared__ __align__(16) uint16_t s_v[H * kVhaWPitch];
+    __shared__ __align__(16) uint16_t s_pt[kLimbs][kVhaWCols * kVhaWPitch];
+
+    for (int idx = tid; idx < H * R; idx += 128) {
+        const int i = idx / R, k = idx % R;
+        s_v[i * kVhaWPitch + k] = v[(long)i * v_rs + (long)k * v_ds];
     }
     __syncthreads();
 
-    vha_v8s uf[kHG];
+    vha_v8s vf[kHG][kRG];
 #pragma unroll
-    for (int kc = 0; kc < kHG; ++kc)
-        uf[kc] = __builtin_bit_cast(
-            vha_v8s, *(const uint4*)(s_ut + n * kPitch + kc * 16 + 8 * hh));
+    for (int ic = 0; ic < kHG; ++ic)
+#pragma unroll
+        for (int kc = 0; kc < kRG; ++kc)
+            vf[ic][kc] = __builtin_bit_cast(
+                vha_v8s, *(const uint4*)(s_v + (ic * 16 + n) * kVhaWPitch + kc * 16 + 8 * hh));
 
     const int m_end = min(M, m0 + kVhaWRows);
-    uint4 pa = make_uint4(0, 0, 0, 0), pb = make_uint4(0, 0, 0, 0);
+    uint4 pa[kItB], pb[kItB];
+    float4 pfa[kItF], pfb[kItF];
     auto fetch = [&](int m) __attribute__((always_inline)) {
-        if (tid < 4 * H) {
-            const int q = tid & 7, jp = tid >> 3;
-            const uint16_t* xp = x + (long)m * x_rs + (long)(2 * jp) * x_hs + col0 + 8 * q;
-            pa = *(const uint4*)xp;
-            pb = *(const uint4*)(xp + x_hs);
+        if constexpr (PartBF16) {
+#pragma unroll
+            for (int it = 0; it < kItB; ++it) {
+                const int idx = tid + it * 128;
+                if (idx < 4 * R) {
+                    const int q = idx & 7, kp = idx >> 3;
+                    const uint16_t* pp = (const uint16_t*)part + (long)m * p_rs +
+                                         (long)(2 * kp) * p_hs + col0 + 8 * q;
+                    pa[it] = *(const uint4*)pp;
+                    pb[it] = *(const uint4*)(pp + p_hs);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int it = 0; it < kItF; ++it) {
+                const int idx = tid + it * 128;
+                if (idx < 8 * R) {
+                    const int q4 = idx & 15, kp = idx >> 4;
+                    const float* pp = (const float*)part + (long)m * p_rs +
+                                      (long)(2 * kp) * p_hs + col0 + 4 * q4;
+                    pfa[it] = *(const float4*)pp;
+                    pfb[it] = *(const float4*)(pp + p_hs);
+                }
+            }
         }
     };
     if (m0 < m_end) fetch(m0);
     for (int m = m0; m < m_end; ++m) {
         __syncthreads();
-        if (tid < 4 * H) {
-            const int q = tid & 7, jp = tid >> 3;
-            const unsigned a4[4] = {pa.x, pa.y, pa.z, pa.w};
-            const unsigned b4[4] = {pb.x, pb.y, pb.z, pb.w};
-            unsigned* col = (unsigned*)s_xt + (8 * q) * (kPitch / 2) + jp;
+        if constexpr (PartBF16) {
 #pragma unroll
-            for (int w = 0; w < 4; ++w) {
-                col[(2 * w) * (kPitch / 2)]     = (a4[w] & 0xffffu) | (b4[w] << 16);
-                col[(2 * w + 1) * (kPitch / 2)] = (a4[w] >> 16) | (b4[w] & 0xffff0000u);
+            for (int it = 0; it < kItB; ++it) {
+                const int idx = tid + it * 128;
+                if (idx < 4 * R) {
+                    const int q = idx & 7, kp = idx >> 3;
+                    const unsigned a4[4] = {pa[it].x, pa[it].y, pa[it].z, pa[it].w};
+                    const unsigned b4[4] = {pb[it].x, pb[it].y, pb[it].z, pb[it].w};
+                    unsigned* col = (unsigned*)s_pt[0] + (8 * q) * (kVhaWPitch / 2) + kp;
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        col[(2 * w) * (kVhaWPitch / 2)]     = (a4[w] & 0xffffu) | (b4[w] << 16);
+                        col[(2 * w + 1) * (kVhaWPitch / 2)] = (a4[w] >> 16) | (b4[w] & 0xffff0000u);
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int it = 0; it < kItF; ++it) {
+                const int idx = tid + it * 128;
+                if (idx < 8 * R) {
+                    const int q4 = idx & 15, kp = idx >> 4;
+                    const float va[4] = { pfa[it].x, pfa[it].y, pfa[it].z, pfa[it].w };
+                    const float vb[4] = { pfb[it].x, pfb[it].y, pfb[it].z, pfb[it].w };
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        unsigned u0, u1, u2;
+                        vha_ozaki_bf16x3_pair(va[e], vb[e], u0, u1, u2);
+                        const int row_off = (4 * q4 + e) * (kVhaWPitch / 2) + kp;
+                        ((unsigned*)s_pt[0])[row_off] = u0;
+                        ((unsigned*)s_pt[1])[row_off] = u1;
+                        ((unsigned*)s_pt[2])[row_off] = u2;
+                    }
+                }
             }
         }
         __syncthreads();
         if (m + 1 < m_end) fetch(m + 1);
 
-        vha_v8s xf[kHG];
+        vha_v8s pf0[kRG], pf1[kRG], pf2[kRG];
 #pragma unroll
-        for (int kc = 0; kc < kHG; ++kc)
-            xf[kc] = __builtin_bit_cast(
-                vha_v8s, *(const uint4*)(s_xt + (wave * 16 + n) * kPitch + kc * 16 + 8 * hh));
-        vha_v8f acc;
-#pragma unroll
-        for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
-#pragma unroll
-        for (int kc = 0; kc < kHG; ++kc)
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(xf[kc], uf[kc], acc);
-
-        float* pp = part + (long)m * p_rs + (long)n * p_hs + col0 + wave * 16 + 8 * hh;
-        *(float4*)pp       = make_float4(acc[0], acc[1], acc[2], acc[3]);
-        *(float4*)(pp + 4) = make_float4(acc[4], acc[5], acc[6], acc[7]);
-    }
-}
-
-template <int H>
-__global__ __launch_bounds__(128) void vha_postmix_finish_wmma(
-    const uint16_t* __restrict__ x,
-    const uint16_t* __restrict__ v,
-    const float* __restrict__ part,
-    uint16_t* __restrict__ out,
-    int M,
-    long x_rs,
-    long x_hs,
-    long v_rs,
-    long v_ds,
-    long p_rs,
-    long p_hs,
-    long o_rs,
-    long o_hs) {
-    static_assert(H == 16 || H == 32, "H must be 16 or 32");
-    constexpr int kHG = H / 16;
-    constexpr int kVPitch = 24;
-
-    union SharedFinish {
-        uint16_t s_v[H * kVPitch];
-        uint16_t s_pt[3][kVhaWCols * kVPitch];
-    };
-    __shared__ __align__(16) SharedFinish sm;
-
-    const int m0   = (int)blockIdx.y * kVhaWRows;
-    const int col0 = (int)blockIdx.x * kVhaWCols;
-    const int tid  = (int)threadIdx.x;
-    const int lane = tid & 31, wave = tid >> 5;
-    const int n    = lane & 15, hh = lane >> 4;
-
-    for (int idx = tid; idx < H * 16; idx += 128) {
-        const int i = idx >> 4, k = idx & 15;
-        sm.s_v[i * kVPitch + k] = v[(long)i * v_rs + (long)k * v_ds];
-    }
-    __syncthreads();
-
-    vha_v8s vf[kHG];
-#pragma unroll
-    for (int ic = 0; ic < kHG; ++ic)
-        vf[ic] = __builtin_bit_cast(
-            vha_v8s, *(const uint4*)(sm.s_v + (ic * 16 + n) * kVPitch + 8 * hh));
-    __syncthreads();
-
-    const int m_end = min(M, m0 + kVhaWRows);
-    const int q4 = tid & 15;
-    const int kp = tid >> 4;
-    for (int m = m0; m < m_end; ++m) {
-        const float* pa_ptr = part + (long)m * p_rs + (long)(2 * kp) * p_hs + col0 + 4 * q4;
-        const float4 fa = *(const float4*)pa_ptr;
-        const float4 fb = *(const float4*)(pa_ptr + p_hs);
-        const float va[4] = {fa.x, fa.y, fa.z, fa.w};
-        const float vb[4] = {fb.x, fb.y, fb.z, fb.w};
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            unsigned u0, u1, u2;
-            vha_ozaki_bf16x3_pair(va[e], vb[e], u0, u1, u2);
-            const int row_off = (4 * q4 + e) * (kVPitch / 2) + kp;
-            ((unsigned*)sm.s_pt[0])[row_off] = u0;
-            ((unsigned*)sm.s_pt[1])[row_off] = u1;
-            ((unsigned*)sm.s_pt[2])[row_off] = u2;
+        for (int kc = 0; kc < kRG; ++kc) {
+            pf0[kc] = __builtin_bit_cast(
+                vha_v8s, *(const uint4*)(s_pt[0] + (wave * 16 + n) * kVhaWPitch + kc * 16 + 8 * hh));
+            if constexpr (!PartBF16) {
+                pf1[kc] = __builtin_bit_cast(
+                    vha_v8s, *(const uint4*)(s_pt[1] + (wave * 16 + n) * kVhaWPitch + kc * 16 + 8 * hh));
+                pf2[kc] = __builtin_bit_cast(
+                    vha_v8s, *(const uint4*)(s_pt[2] + (wave * 16 + n) * kVhaWPitch + kc * 16 + 8 * hh));
+            }
         }
-        __syncthreads();
-
-        const int r_pt = wave * 16 + n;
-        const vha_v8s pf0 = __builtin_bit_cast(vha_v8s, *(const uint4*)(sm.s_pt[0] + r_pt * kVPitch + 8 * hh));
-        const vha_v8s pf1 = __builtin_bit_cast(vha_v8s, *(const uint4*)(sm.s_pt[1] + r_pt * kVPitch + 8 * hh));
-        const vha_v8s pf2 = __builtin_bit_cast(vha_v8s, *(const uint4*)(sm.s_pt[2] + r_pt * kVPitch + 8 * hh));
-
 #pragma unroll
         for (int ic = 0; ic < kHG; ++ic) {
+            const long xo = (long)m * x_rs + (long)(ic * 16 + n) * x_hs + col0 + wave * 16 + 8 * hh;
+            const uint4 xv = *(const uint4*)(x + xo);
             vha_v8f acc;
 #pragma unroll
             for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(pf2, vf[ic], acc);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(pf1, vf[ic], acc);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(pf0, vf[ic], acc);
-
-            const int head_i = ic * 16 + n;
-            const int col_l  = col0 + wave * 16 + 8 * hh;
-            const uint4 xv   = *(const uint4*)(x + (long)m * x_rs + (long)head_i * x_hs + col_l);
-            const unsigned xw[4] = {xv.x, xv.y, xv.z, xv.w};
-            uint16_t* op = out + (long)m * o_rs + (long)head_i * o_hs + col_l;
+            if constexpr (!PartBF16) {
+#pragma unroll
+                for (int kc = 0; kc < kRG; ++kc)
+                    acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(pf2[kc], vf[ic][kc], acc);
+#pragma unroll
+                for (int kc = 0; kc < kRG; ++kc)
+                    acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(pf1[kc], vf[ic][kc], acc);
+            }
+#pragma unroll
+            for (int kc = 0; kc < kRG; ++kc)
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(pf0[kc], vf[ic][kc], acc);
+            acc[0] += bf16_to_f32((uint16_t)(xv.x & 0xffffu));
+            acc[1] += bf16_to_f32((uint16_t)(xv.x >> 16));
+            acc[2] += bf16_to_f32((uint16_t)(xv.y & 0xffffu));
+            acc[3] += bf16_to_f32((uint16_t)(xv.y >> 16));
+            acc[4] += bf16_to_f32((uint16_t)(xv.z & 0xffffu));
+            acc[5] += bf16_to_f32((uint16_t)(xv.z >> 16));
+            acc[6] += bf16_to_f32((uint16_t)(xv.w & 0xffffu));
+            acc[7] += bf16_to_f32((uint16_t)(xv.w >> 16));
+            uint16_t* op = out + (long)m * o_rs + (long)(ic * 16 + n) * o_hs + col0 + wave * 16 + 8 * hh;
             *(uint4*)op = make_uint4(
-                (unsigned)f32_to_bf16(acc[0] + bf16_to_f32((uint16_t)(xw[0] & 0xffffu))) |
-                ((unsigned)f32_to_bf16(acc[1] + bf16_to_f32((uint16_t)(xw[0] >> 16))) << 16),
-                (unsigned)f32_to_bf16(acc[2] + bf16_to_f32((uint16_t)(xw[1] & 0xffffu))) |
-                ((unsigned)f32_to_bf16(acc[3] + bf16_to_f32((uint16_t)(xw[1] >> 16))) << 16),
-                (unsigned)f32_to_bf16(acc[4] + bf16_to_f32((uint16_t)(xw[2] & 0xffffu))) |
-                ((unsigned)f32_to_bf16(acc[5] + bf16_to_f32((uint16_t)(xw[2] >> 16))) << 16),
-                (unsigned)f32_to_bf16(acc[6] + bf16_to_f32((uint16_t)(xw[3] & 0xffffu))) |
-                ((unsigned)f32_to_bf16(acc[7] + bf16_to_f32((uint16_t)(xw[3] >> 16))) << 16));
+                (unsigned)f32_to_bf16(acc[0]) | (unsigned)f32_to_bf16(acc[1]) << 16,
+                (unsigned)f32_to_bf16(acc[2]) | (unsigned)f32_to_bf16(acc[3]) << 16,
+                (unsigned)f32_to_bf16(acc[4]) | (unsigned)f32_to_bf16(acc[5]) << 16,
+                (unsigned)f32_to_bf16(acc[6]) | (unsigned)f32_to_bf16(acc[7]) << 16);
         }
-        if (m + 1 < m_end) __syncthreads();
     }
 }
 
-/* Both forms share the geometry checks; `part` is the f32 slab the world adds. */
+/* Both forms share the geometry checks; `part` is the f32 or bf16 slab the world adds. */
 static int vha_split_geom(const RadArgs* a, const RadTensor* x, const RadTensor* uv,
                           const RadTensor* part, bool out_bf16, const RadTensor* out,
                           long* M, long x_rs[2], long x_hs[2], long uv_rs[2], long uv_ds[2],
@@ -1179,7 +1639,10 @@ static int vha_split_geom(const RadArgs* a, const RadTensor* x, const RadTensor*
         rank < 1 || rank > 64)
         return R4D_NO(RAD_E_SHAPE);
     if (!parse_head_mat_bf16(x, *M, heads, hd, x_rs, x_hs)) return R4D_NO(RAD_E_SHAPE);
-    if (!parse_head_mat_f32(part, *M, rank, hd, p_rs, p_hs)) return R4D_NO(RAD_E_SHAPE);
+    const bool part_bf16 = is_bf16(part);
+    if (part_bf16 ? !parse_head_mat_bf16(part, *M, rank, hd, p_rs, p_hs)
+                  : !parse_head_mat_f32(part, *M, rank, hd, p_rs, p_hs))
+        return R4D_NO(RAD_E_SHAPE);
     if (uv->rank != 2 || uv->shape[0] != heads || uv->shape[1] != rank || uv->stride[1] < 1 ||
         uv->stride[0] < rank * uv->stride[1])
         return R4D_NO(RAD_E_SHAPE);
@@ -1198,57 +1661,63 @@ extern "C" int r4d_rad_vha_postmix_partial(const RadArgs* a, RadStream s) {
     const RadTensor* u    = r4d_opt(a, 1);
     const RadTensor* part = r4d_opt(a, 2);
     if (!x || !u || !part) return R4D_NO(RAD_E_INVAL);
-    if (!is_bf16(x) || !is_bf16(u) || !is_f32(part)) return R4D_NO(RAD_E_DTYPE);
+    const bool part_bf16 = is_bf16(part);
+    if (!is_bf16(x) || !is_bf16(u) || (!is_f32(part) && !part_bf16)) return R4D_NO(RAD_E_DTYPE);
     long M, x_rs, x_hs, u_rs, u_ds, p_rs, p_hs, o_rs, o_hs;
     const int st = vha_split_geom(a, x, u, part, false, nullptr, &M, &x_rs, &x_hs, &u_rs, &u_ds,
                                   &p_rs, &p_hs, &o_rs, &o_hs);
     if (st != RAD_OK) return st;
-    const long hd    = (long)r4d_geti_or(a, "head_dim", 0);
     const long heads = (long)r4d_geti_or(a, "heads", 0);
+    const long hd    = (long)r4d_geti_or(a, "head_dim", 0);
     const long rank  = (long)r4d_geti_or(a, "rank", 0);
-    if (M >= kVhaWmmaMinRows && (heads == 32 || heads == 16) && rank == 16 &&
-        hd % kVhaWCols == 0 && r4d_lmqa::aligned16(x->data, x_rs, x_hs) &&
-        ((uintptr_t)part->data & 15u) == 0u && ((p_rs | p_hs) & 3l) == 0l) {
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+    const bool p_al16 = part_bf16
+        ? r4d_lmqa::aligned16(part->data, p_rs, p_hs)
+        : (((uintptr_t)part->data & 15u) == 0u && (p_rs & 3) == 0 && (p_hs & 3) == 0);
+    if (!chain && M >= kVhaWmmaMinRows && (heads == 16 || heads == 32 || heads == 64) &&
+        (rank == 16 || rank == 32) && hd % kVhaWCols == 0 &&
+        r4d_lmqa::aligned16(x->data, x_rs, x_hs) && p_al16) {
         const dim3 wgrid((unsigned)(hd / kVhaWCols), (unsigned)((M + kVhaWRows - 1) / kVhaWRows));
-        return (heads == 32)
-            ? R4D_EMIT(s, (vha_postmix_partial_wmma<32>), wgrid, dim3(128), 0,
-                       (const uint16_t*)x->data, (const uint16_t*)u->data, (float*)part->data,
-                       (int)M, x_rs, x_hs, u_rs, u_ds, p_rs, p_hs)
-            : R4D_EMIT(s, (vha_postmix_partial_wmma<16>), wgrid, dim3(128), 0,
-                       (const uint16_t*)x->data, (const uint16_t*)u->data, (float*)part->data,
-                       (int)M, x_rs, x_hs, u_rs, u_ds, p_rs, p_hs);
+        auto wl = [&](auto hh, auto rr, auto pbf) {
+            constexpr int HH = decltype(hh)::value;
+            constexpr int RR = decltype(rr)::value;
+            constexpr bool PBF = decltype(pbf)::value;
+            return R4D_EMIT(s, (vha_postmix_partial_wmma<HH, RR, PBF>), wgrid, dim3(128), 0,
+                            (const uint16_t*)x->data, (const uint16_t*)u->data, part->data,
+                            (int)M, (int)hd, x_rs, x_hs, u_rs, u_ds, p_rs, p_hs);
+        };
+        auto wr = [&](auto hh, auto rr) {
+            return part_bf16 ? wl(hh, rr, std::true_type{}) : wl(hh, rr, std::false_type{});
+        };
+        auto wh = [&](auto hh) {
+            return rank == 16 ? wr(hh, std::integral_constant<int, 16>{})
+                              : wr(hh, std::integral_constant<int, 32>{});
+        };
+        if (heads == 16) return wh(std::integral_constant<int, 16>{});
+        if (heads == 32) return wh(std::integral_constant<int, 32>{});
+        return wh(std::integral_constant<int, 64>{});
     }
     const int rows_per_block = vha_rows_per_block(M, hd);
     const dim3 grid((unsigned)((hd + kVhaHalf - 1) / kVhaHalf),
                     (unsigned)((M + rows_per_block - 1) / rows_per_block));
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
-    if (heads == 32 && rank == 16) {
-        return chain
-            ? R4D_EMIT(s, (vha_postmix_partial_f32<32, 16, r4dchain>), grid, dim3(kVhaHalfThreads), 0,
-                       (const uint16_t*)x->data, (const uint16_t*)u->data, (float*)part->data,
-                       (int)M, rows_per_block, (int)hd, x_rs, x_hs, u_rs, u_ds, p_rs, p_hs)
-            : R4D_EMIT(s, (vha_postmix_partial_f32<32, 16, R4dUnchained>), grid, dim3(kVhaHalfThreads), 0,
-                       (const uint16_t*)x->data, (const uint16_t*)u->data, (float*)part->data,
-                       (int)M, rows_per_block, (int)hd, x_rs, x_hs, u_rs, u_ds, p_rs, p_hs);
-    }
-    if (heads == 16 && rank == 16) {
-        return chain
-            ? R4D_EMIT(s, (vha_postmix_partial_f32<16, 16, r4dchain>), grid, dim3(kVhaHalfThreads), 0,
-                       (const uint16_t*)x->data, (const uint16_t*)u->data, (float*)part->data,
-                       (int)M, rows_per_block, (int)hd, x_rs, x_hs, u_rs, u_ds, p_rs, p_hs)
-            : R4D_EMIT(s, (vha_postmix_partial_f32<16, 16, R4dUnchained>), grid, dim3(kVhaHalfThreads), 0,
-                       (const uint16_t*)x->data, (const uint16_t*)u->data, (float*)part->data,
-                       (int)M, rows_per_block, (int)hd, x_rs, x_hs, u_rs, u_ds, p_rs, p_hs);
-    }
-    return chain
-        ? R4D_EMIT(s, vha_postmix_partial_kernel<r4dchain>, grid, dim3(kVhaHalfThreads), 0,
-                   (const uint16_t*)x->data, (const uint16_t*)u->data, (float*)part->data,
-                   (int)M, rows_per_block, (int)heads, (int)hd, (int)rank,
-                   x_rs, x_hs, u_rs, u_ds, p_rs, p_hs)
-        : R4D_EMIT(s, vha_postmix_partial_kernel<R4dUnchained>, grid, dim3(kVhaHalfThreads), 0,
-                   (const uint16_t*)x->data, (const uint16_t*)u->data, (float*)part->data,
-                   (int)M, rows_per_block, (int)heads, (int)hd, (int)rank,
-                   x_rs, x_hs, u_rs, u_ds, p_rs, p_hs);
+#define R4D_VHAP_L(K_)                                                       \
+    return R4D_EMIT(s, K_, grid, dim3(kVhaHalfThreads), 0,                   \
+                    (const uint16_t*)x->data, (const uint16_t*)u->data,      \
+                    part->data, (int)M, rows_per_block, (int)heads,          \
+                    (int)hd, (int)rank, x_rs, x_hs, u_rs, u_ds, p_rs, p_hs)
+#define R4D_VHAP_DISPATCH(PBF)                                                               \
+    do {                                                                                     \
+        if (chain && heads == 16 && rank == 16)      R4D_VHAP_L((vha_postmix_partial_f32<16, 16, PBF, r4dchain>)); \
+        else if (chain && heads == 32 && rank == 16) R4D_VHAP_L((vha_postmix_partial_f32<32, 16, PBF, r4dchain>)); \
+        else if (chain)                              R4D_VHAP_L((vha_postmix_partial_kernel<PBF, r4dchain>)); \
+        else if (heads == 16 && rank == 16)          R4D_VHAP_L((vha_postmix_partial_f32<16, 16, PBF>)); \
+        else if (heads == 32 && rank == 16)          R4D_VHAP_L((vha_postmix_partial_f32<32, 16, PBF>)); \
+        else                                         R4D_VHAP_L((vha_postmix_partial_kernel<PBF, R4dUnchained>)); \
+    } while (0)
+    if (part_bf16) R4D_VHAP_DISPATCH(true);
+    else           R4D_VHAP_DISPATCH(false);
+#undef R4D_VHAP_DISPATCH
+#undef R4D_VHAP_L
 }
 
 extern "C" int r4d_rad_vha_postmix_finish(const RadArgs* a, RadStream s) {
@@ -1257,63 +1726,67 @@ extern "C" int r4d_rad_vha_postmix_finish(const RadArgs* a, RadStream s) {
     const RadTensor* part = r4d_opt(a, 2);
     const RadTensor* out  = r4d_opt(a, 3);
     if (!x || !v || !part || !out) return R4D_NO(RAD_E_INVAL);
-    if (!is_bf16(x) || !is_bf16(v) || !is_bf16(out) || !is_f32(part))
+    const bool part_bf16 = is_bf16(part);
+    if (!is_bf16(x) || !is_bf16(v) || !is_bf16(out) || (!is_f32(part) && !part_bf16))
         return R4D_NO(RAD_E_DTYPE);
     long M, x_rs, x_hs, v_rs, v_ds, p_rs, p_hs, o_rs, o_hs;
     const int st = vha_split_geom(a, x, v, part, true, out, &M, &x_rs, &x_hs, &v_rs, &v_ds,
                                   &p_rs, &p_hs, &o_rs, &o_hs);
     if (st != RAD_OK) return st;
-    const long hd    = (long)r4d_geti_or(a, "head_dim", 0);
     const long heads = (long)r4d_geti_or(a, "heads", 0);
+    const long hd    = (long)r4d_geti_or(a, "head_dim", 0);
     const long rank  = (long)r4d_geti_or(a, "rank", 0);
-    if (M >= kVhaWmmaMinRows && (heads == 32 || heads == 16) && rank == 16 &&
-        hd % kVhaWCols == 0 && r4d_lmqa::aligned16(x->data, x_rs, x_hs) &&
-        r4d_lmqa::aligned16(out->data, o_rs, o_hs) &&
-        ((uintptr_t)part->data & 15u) == 0u && ((p_rs | p_hs) & 3l) == 0l) {
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+    const bool p_al16 = part_bf16
+        ? r4d_lmqa::aligned16(part->data, p_rs, p_hs)
+        : (((uintptr_t)part->data & 15u) == 0u && (p_rs & 3) == 0 && (p_hs & 3) == 0);
+    if (!chain && M >= kVhaWmmaMinRows && (heads == 16 || heads == 32 || heads == 64) &&
+        (rank == 16 || rank == 32) && hd % kVhaWCols == 0 &&
+        r4d_lmqa::aligned16(x->data, x_rs, x_hs) &&
+        r4d_lmqa::aligned16(out->data, o_rs, o_hs) && p_al16) {
         const dim3 wgrid((unsigned)(hd / kVhaWCols), (unsigned)((M + kVhaWRows - 1) / kVhaWRows));
-        return (heads == 32)
-            ? R4D_EMIT(s, (vha_postmix_finish_wmma<32>), wgrid, dim3(128), 0,
-                       (const uint16_t*)x->data, (const uint16_t*)v->data, (const float*)part->data,
-                       (uint16_t*)out->data, (int)M, x_rs, x_hs, v_rs, v_ds, p_rs, p_hs, o_rs, o_hs)
-            : R4D_EMIT(s, (vha_postmix_finish_wmma<16>), wgrid, dim3(128), 0,
-                       (const uint16_t*)x->data, (const uint16_t*)v->data, (const float*)part->data,
-                       (uint16_t*)out->data, (int)M, x_rs, x_hs, v_rs, v_ds, p_rs, p_hs, o_rs, o_hs);
+        auto wl = [&](auto hh, auto rr, auto pbf) {
+            constexpr int HH = decltype(hh)::value;
+            constexpr int RR = decltype(rr)::value;
+            constexpr bool PBF = decltype(pbf)::value;
+            return R4D_EMIT(s, (vha_postmix_finish_wmma<HH, RR, PBF>), wgrid, dim3(128), 0,
+                            (const uint16_t*)x->data, (const uint16_t*)v->data, part->data,
+                            (uint16_t*)out->data, (int)M, (int)hd,
+                            x_rs, x_hs, v_rs, v_ds, p_rs, p_hs, o_rs, o_hs);
+        };
+        auto wr = [&](auto hh, auto rr) {
+            return part_bf16 ? wl(hh, rr, std::true_type{}) : wl(hh, rr, std::false_type{});
+        };
+        auto wh = [&](auto hh) {
+            return rank == 16 ? wr(hh, std::integral_constant<int, 16>{})
+                              : wr(hh, std::integral_constant<int, 32>{});
+        };
+        if (heads == 16) return wh(std::integral_constant<int, 16>{});
+        if (heads == 32) return wh(std::integral_constant<int, 32>{});
+        return wh(std::integral_constant<int, 64>{});
     }
     const int rows_per_block = vha_rows_per_block(M, hd);
     const dim3 grid((unsigned)((hd + kVhaHalf - 1) / kVhaHalf),
                     (unsigned)((M + rows_per_block - 1) / rows_per_block));
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
-    if (heads == 32 && rank == 16) {
-        return chain
-            ? R4D_EMIT(s, (vha_postmix_finish_f32<32, 16, r4dchain>), grid, dim3(kVhaHalfThreads), 0,
-                       (const uint16_t*)x->data, (const uint16_t*)v->data, (const float*)part->data,
-                       (uint16_t*)out->data, (int)M, rows_per_block, (int)hd,
-                       x_rs, x_hs, v_rs, v_ds, p_rs, p_hs, o_rs, o_hs)
-            : R4D_EMIT(s, (vha_postmix_finish_f32<32, 16, R4dUnchained>), grid, dim3(kVhaHalfThreads), 0,
-                       (const uint16_t*)x->data, (const uint16_t*)v->data, (const float*)part->data,
-                       (uint16_t*)out->data, (int)M, rows_per_block, (int)hd,
-                       x_rs, x_hs, v_rs, v_ds, p_rs, p_hs, o_rs, o_hs);
-    }
-    if (heads == 16 && rank == 16) {
-        return chain
-            ? R4D_EMIT(s, (vha_postmix_finish_f32<16, 16, r4dchain>), grid, dim3(kVhaHalfThreads), 0,
-                       (const uint16_t*)x->data, (const uint16_t*)v->data, (const float*)part->data,
-                       (uint16_t*)out->data, (int)M, rows_per_block, (int)hd,
-                       x_rs, x_hs, v_rs, v_ds, p_rs, p_hs, o_rs, o_hs)
-            : R4D_EMIT(s, (vha_postmix_finish_f32<16, 16, R4dUnchained>), grid, dim3(kVhaHalfThreads), 0,
-                       (const uint16_t*)x->data, (const uint16_t*)v->data, (const float*)part->data,
-                       (uint16_t*)out->data, (int)M, rows_per_block, (int)hd,
-                       x_rs, x_hs, v_rs, v_ds, p_rs, p_hs, o_rs, o_hs);
-    }
-    return chain
-        ? R4D_EMIT(s, vha_postmix_finish_kernel<r4dchain>, grid, dim3(kVhaHalfThreads), 0,
-                   (const uint16_t*)x->data, (const uint16_t*)v->data, (const float*)part->data,
-                   (uint16_t*)out->data, (int)M, rows_per_block, (int)heads, (int)hd, (int)rank,
-                   x_rs, x_hs, v_rs, v_ds, p_rs, p_hs, o_rs, o_hs)
-        : R4D_EMIT(s, vha_postmix_finish_kernel<R4dUnchained>, grid, dim3(kVhaHalfThreads), 0,
-                   (const uint16_t*)x->data, (const uint16_t*)v->data, (const float*)part->data,
-                   (uint16_t*)out->data, (int)M, rows_per_block, (int)heads, (int)hd, (int)rank,
-                   x_rs, x_hs, v_rs, v_ds, p_rs, p_hs, o_rs, o_hs);
+#define R4D_VHAF_L(K_)                                                       \
+    return R4D_EMIT(s, K_, grid, dim3(kVhaHalfThreads), 0,                   \
+                    (const uint16_t*)x->data, (const uint16_t*)v->data,      \
+                    part->data, (uint16_t*)out->data, (int)M,                \
+                    rows_per_block, (int)heads, (int)hd, (int)rank,          \
+                    x_rs, x_hs, v_rs, v_ds, p_rs, p_hs, o_rs, o_hs)
+#define R4D_VHAF_DISPATCH(PBF)                                                               \
+    do {                                                                                     \
+        if (chain && heads == 16 && rank == 16)      R4D_VHAF_L((vha_postmix_finish_f32<16, 16, PBF, r4dchain>)); \
+        else if (chain && heads == 32 && rank == 16) R4D_VHAF_L((vha_postmix_finish_f32<32, 16, PBF, r4dchain>)); \
+        else if (chain)                              R4D_VHAF_L((vha_postmix_finish_kernel<PBF, r4dchain>)); \
+        else if (heads == 16 && rank == 16)          R4D_VHAF_L((vha_postmix_finish_f32<16, 16, PBF>)); \
+        else if (heads == 32 && rank == 16)          R4D_VHAF_L((vha_postmix_finish_f32<32, 16, PBF>)); \
+        else                                         R4D_VHAF_L((vha_postmix_finish_kernel<PBF, R4dUnchained>)); \
+    } while (0)
+    if (part_bf16) R4D_VHAF_DISPATCH(true);
+    else           R4D_VHAF_DISPATCH(false);
+#undef R4D_VHAF_DISPATCH
+#undef R4D_VHAF_L
 }
 
 extern "C" int r4d_rad_hca_compress(const RadArgs* a, RadStream s) {
@@ -1379,28 +1852,26 @@ extern "C" int r4d_rad_hca_compress(const RadArgs* a, RadStream s) {
 
     const int thr = (int)std::min(512l, ((n + 31) / 32) * 32);
     const bool w_bf16 = is_bf16(w);
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
-    const int32_t* page_p = page ? (const int32_t*)page->data : (const int32_t*)nullptr;
-    if (w_bf16) {
-        return R4D_EMIT(s,
-                        (chain ? hca_compress_kernel<true, r4dchain>
-                               : hca_compress_kernel<true, R4dUnchained>),
-                        dim3((unsigned)M), dim3((unsigned)thr), 0,
-                        (const uint16_t*)kg->data, (const float*)ape->data,
-                        (const void*)w->data, page_p, (const int32_t*)pos->data,
-                        (uint16_t*)out->data, (int)n, (int)ratio, (int)rot, (int)rot_off,
-                        (long)kg->stride[0], (long)ape->stride[0], (long)w->stride[0],
-                        pos_step, out_ps, (long)out->shape[0], eps, theta, rscale, yarn);
-    }
-    return R4D_EMIT(s,
-                    (chain ? hca_compress_kernel<false, r4dchain>
-                           : hca_compress_kernel<false, R4dUnchained>),
-                    dim3((unsigned)M), dim3((unsigned)thr), 0,
-                    (const uint16_t*)kg->data, (const float*)ape->data,
-                    (const void*)w->data, page_p, (const int32_t*)pos->data,
-                    (uint16_t*)out->data, (int)n, (int)ratio, (int)rot, (int)rot_off,
-                    (long)kg->stride[0], (long)ape->stride[0], (long)w->stride[0],
-                    pos_step, out_ps, (long)out->shape[0], eps, theta, rscale, yarn);
+    const bool chain  = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+    auto emit = [&](auto wb_tag) -> int {
+        constexpr bool WB = decltype(wb_tag)::value;
+        return chain
+            ? R4D_EMIT(s, (hca_compress_kernel<WB, r4dchain>), dim3((unsigned)M), dim3((unsigned)thr), 0,
+                       (const uint16_t*)kg->data, (const float*)ape->data, w->data,
+                       page ? (const int32_t*)page->data : nullptr,
+                       (const int32_t*)pos->data, (uint16_t*)out->data,
+                       (int)n, (int)ratio, (int)rot, (int)rot_off,
+                       (long)kg->stride[0], (long)ape->stride[0], (long)w->stride[0],
+                       pos_step, out_ps, (long)out->shape[0], eps, theta, rscale, yarn)
+            : R4D_EMIT(s, (hca_compress_kernel<WB, R4dUnchained>), dim3((unsigned)M), dim3((unsigned)thr), 0,
+                       (const uint16_t*)kg->data, (const float*)ape->data, w->data,
+                       page ? (const int32_t*)page->data : nullptr,
+                       (const int32_t*)pos->data, (uint16_t*)out->data,
+                       (int)n, (int)ratio, (int)rot, (int)rot_off,
+                       (long)kg->stride[0], (long)ape->stride[0], (long)w->stride[0],
+                       pos_step, out_ps, (long)out->shape[0], eps, theta, rscale, yarn);
+    };
+    return w_bf16 ? emit(std::true_type{}) : emit(std::false_type{});
 }
 
 extern "C" int64_t r4d_rad_hca_attn_scratch(const RadArgs* a) {
@@ -1423,9 +1894,10 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     const RadTensor* cu        = r4d_opt(a, 7);
     const RadTensor* sinks     = r4d_opt(a, 8);
     const RadTensor* out       = r4d_opt(a, 9);
-    const long ratio  = (long)r4d_geti_or(a, "ratio", 0);
-    const long anchor = (long)r4d_geti_or(a, "anchor", 0);
-    const bool comp   = ratio > 0;
+    const long ratio    = (long)r4d_geti_or(a, "ratio", 0);
+    const long anchor   = (long)r4d_geti_or(a, "anchor", 0);
+    const long row_tail = (long)r4d_geti_or(a, "row_tail", 0);
+    const bool comp     = ratio > 0;
     if (!q || !raw_kv || !raw_bt || !positions || !cu || !sinks || !out)
         return R4D_NO(RAD_E_INVAL);
     if (comp && (!comp_kv || !comp_bt)) return R4D_NO(RAD_E_INVAL);
@@ -1474,6 +1946,8 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
         return R4D_NO(RAD_E_SHAPE);
 
     if (positions->rank != 1 || positions->shape[0] < M) return R4D_NO(RAD_E_SHAPE);
+    const long row_off = row_tail ? ((long)positions->shape[0] - M) : 0;
+    if (row_off < 0 || row_off > 65535) return R4D_NO(RAD_E_SHAPE);
     if (sinks->rank != 1 || sinks->shape[0] < heads) return R4D_NO(RAD_E_SHAPE);
     if (raw_used && (raw_used->rank != 1 || raw_used->shape[0] < seqs)) return R4D_NO(RAD_E_SHAPE);
 
@@ -1502,6 +1976,7 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     m.seqs           = (int)seqs;
     m.splits         = splits;
     m.anchor         = (int)anchor;
+    m.row_off        = (int)row_off;
     m.comp_blocks    = comp ? (int)comp_bt->shape[1] : 0;
     m.raw_blocks     = (int)raw_bt->shape[1];
     m.comp_pages     = comp ? (long)comp_kv->shape[0] : 0;
@@ -1523,11 +1998,11 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
 
     const bool sink_bf16 = is_bf16(sinks);
 
-    /* A prefill chunk: one 16/32/48/64-head WMMA workgroup a row (r4d_latent_mqa_wmma.h). */
-    if (M >= r4d_lmqa::kMinRows && r4d_lmqa::heads_ok(heads) && anchor == 0 &&
+    const bool wmma_aligned =
         r4d_lmqa::aligned16(q->data, q_r, q_h) && r4d_lmqa::aligned16(out->data, o_r, o_h) &&
         r4d_lmqa::aligned16(raw_kv->data, m.raw_p, m.raw_t) &&
-        (!comp || r4d_lmqa::aligned16(comp_kv->data, comp_p))) {
+        (!comp || r4d_lmqa::aligned16(comp_kv->data, comp_p));
+    auto make_wmma_meta = [&]() {
         HcaSrc::Meta w{};
         w.c.q     = m.q;
         w.c.out   = m.out;
@@ -1538,19 +2013,112 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
         w.c.scale = scale;
         w.comp_kv = m.comp_kv; w.comp_bt = m.comp_bt; w.raw_kv = m.raw_kv; w.raw_bt = m.raw_bt;
         w.raw_used = m.raw_used; w.pos = m.pos; w.cu = m.cu;
-        w.rows = m.rows; w.ratio = m.ratio; w.window = m.window; w.bs = m.bs; w.seqs = m.seqs;
-        w.comp_blocks = m.comp_blocks; w.raw_blocks = m.raw_blocks;
+        w.rows = m.rows; w.ratio = m.ratio; w.window = m.window; w.bs = m.bs;
+        w.bs_shift = (bs > 0 && (bs & (bs - 1)) == 0) ? __builtin_ctz((unsigned)bs) : -1;
+        w.bs_mask = (int)bs - 1;
+        w.seqs = m.seqs;
+        w.comp_blocks = m.comp_blocks; w.raw_blocks = m.raw_blocks; w.anchor = m.anchor;
+        w.row_off = m.row_off;
         w.comp_pages = m.comp_pages; w.raw_pages = m.raw_pages; w.comp_p = m.comp_p;
         w.raw_p = m.raw_p; w.raw_t = m.raw_t; w.cbt_r = m.cbt_r; w.cbt_c = m.cbt_c;
         w.rbt_r = m.rbt_r; w.rbt_c = m.rbt_c; w.pos_s = m.pos_s; w.used_s = m.used_s;
+        return w;
+    };
+
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+    /* Multi-row WMMA for head-sharded concurrency/verify (M = min_m..64):
+     * loads each KV key once per QROWS x HEADS (64x less KV traffic at TP4).
+     * At M >= 33 (TP4, nrg >= 9) or nrg >= 16, run direct sk=1 (zero scratch, zero merge launch!).
+     * Below that, cap sk <= 4 so short contexts never waste 16 splits on ~8 key tiles. */
+    static const bool splitk_wmma_on = []() {
+        const char* e = std::getenv("RADIANCE_HCA_SPLITK_WMMA");
+        return !(e && e[0] == '0');
+    }();
+    static const int splitk_min_m = []() {
+        const char* e = std::getenv("RADIANCE_HCA_SPLITK_MIN_M");
+        if (!e || !*e) return 16;
+        int v = std::atoi(e);
+        return (v >= 4 && v <= 64) ? v : 16;
+    }();
+    if (splitk_wmma_on && wmma_aligned && M >= splitk_min_m && M <= 64 &&
+        (heads == 16 || heads == 32)) {
+        const int qr = (heads == 16) ? 4 : 2;
+        const int nrg = (int)((M + qr - 1) / qr);
+        HcaSrc::Meta w = make_wmma_meta();
+        if (nrg >= 12) {
+            const int sk_kind = sinks ? (sink_bf16 ? 2 : 1) : 0;
+            auto emit_dir = [&](auto hh, auto qr_c, auto sk_c, auto ch) -> int {
+                constexpr int HH = decltype(hh)::value, QR = decltype(qr_c)::value;
+                constexpr int SK = decltype(sk_c)::value;
+                using CH = decltype(ch);
+                return R4D_EMIT(s, (hca_attn_wmma_multirow<HH, QR, SK, CH>),
+                                dim3((unsigned)nrg), dim3(512), 0, w);
+            };
+            auto emit_dir_sk = [&](auto hh, auto qr_c, auto ch) -> int {
+                if (sk_kind == 2) return emit_dir(hh, qr_c, std::integral_constant<int, 2>{}, ch);
+                if (sk_kind == 1) return emit_dir(hh, qr_c, std::integral_constant<int, 1>{}, ch);
+                return emit_dir(hh, qr_c, std::integral_constant<int, 0>{}, ch);
+            };
+            auto emit_dir_h = [&](auto ch) -> int {
+                if (heads == 16)
+                    return emit_dir_sk(std::integral_constant<int, 16>{},
+                                       std::integral_constant<int, 4>{}, ch);
+                return emit_dir_sk(std::integral_constant<int, 32>{},
+                                   std::integral_constant<int, 2>{}, ch);
+            };
+            return chain ? emit_dir_h(r4dchain{}) : emit_dir_h(R4dUnchained{});
+        }
+        if (a && a->scratch) {
+            int sk = std::min(4, std::max(2, 16 / nrg));
+            const int sk_cap = (int)(slots / (M * heads));
+            if (sk > sk_cap) sk = sk_cap;
+            if (sk >= 2) {
+                m.splits = sk;
+                m.out_or_scratch = a->scratch;
+                const dim3 sgrid((unsigned)nrg, (unsigned)sk);
+                const dim3 mgrid((unsigned)M, (unsigned)((heads + 3) / 4));
+                auto emit_sk = [&](auto hh, auto qr_c, auto sb, auto ch) -> int {
+                    constexpr int HH = decltype(hh)::value, QR = decltype(qr_c)::value;
+                    constexpr bool SB = decltype(sb)::value;
+                    using CH = decltype(ch);
+                    const int rc = R4D_EMIT(s, (hca_attn_wmma_splitk<HH, QR, CH>), sgrid, dim3(512), 0,
+                                            w, (float*)a->scratch, sk);
+                    if (rc != RAD_OK) return rc;
+                    return R4D_EMIT(s, (merge_hca<SB, CH>), mgrid, dim3(128), 0, m);
+                };
+                auto emit_sk_h = [&](auto sb, auto ch) -> int {
+                    if (heads == 16) return emit_sk(std::integral_constant<int, 16>{},
+                                                    std::integral_constant<int, 4>{}, sb, ch);
+                    return emit_sk(std::integral_constant<int, 32>{},
+                                   std::integral_constant<int, 2>{}, sb, ch);
+                };
+                if (sink_bf16)
+                    return chain ? emit_sk_h(std::true_type{}, r4dchain{})
+                                 : emit_sk_h(std::true_type{}, R4dUnchained{});
+                return chain ? emit_sk_h(std::false_type{}, r4dchain{})
+                             : emit_sk_h(std::false_type{}, R4dUnchained{});
+            }
+        }
+    }
+
+    /* A prefill chunk: one 16/32/48/64-head WMMA workgroup a row (r4d_latent_mqa_wmma.h). */
+    if (M >= r4d_lmqa::kMinRows && r4d_lmqa::heads_ok(heads) && wmma_aligned) {
+        HcaSrc::Meta w = make_wmma_meta();
         auto wl = [&](auto hh, auto sk) {
             constexpr int HH = decltype(hh)::value, SK = decltype(sk)::value;
             return R4D_EMIT(s, (r4d_lmqa::latent_mqa_wmma<HcaSrc, HH, 0, SK>), dim3((unsigned)M),
                             dim3(r4d_lmqa::wmma_threads(HH)), 0, w);
         };
+        auto wm = [&](auto hh, auto qr, auto sk) {
+            constexpr int HH = decltype(hh)::value, QR = decltype(qr)::value, SK = decltype(sk)::value;
+            return R4D_EMIT(s, (hca_attn_wmma_multirow<HH, QR, SK>),
+                            dim3((unsigned)((M + QR - 1) / QR)), dim3(512), 0, w);
+        };
         auto wh = [&](auto sk) {
-            if (heads == 16) return wl(std::integral_constant<int, 16>{}, sk);
-            if (heads == 32) return wl(std::integral_constant<int, 32>{}, sk);
+            if (heads == 16) return wm(std::integral_constant<int, 16>{},
+                                       std::integral_constant<int, 4>{}, sk);
+            if (heads == 32) return wm(std::integral_constant<int, 32>{},
+                                       std::integral_constant<int, 2>{}, sk);
             if (heads == 48) return wl(std::integral_constant<int, 48>{}, sk);
             return wl(std::integral_constant<int, 64>{}, sk);
         };
@@ -1560,7 +2128,6 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
 
     const dim3 agrid((unsigned)M, (unsigned)((heads + 3) / 4), (unsigned)splits);
     const dim3 mgrid((unsigned)M, (unsigned)((heads + 3) / 4));
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
     auto emit_pair = [&](auto sb, auto ch) -> int {
         constexpr bool SB = decltype(sb)::value;
         using CH = decltype(ch);

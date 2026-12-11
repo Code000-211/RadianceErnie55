@@ -77,6 +77,133 @@ __global__ void project_expand_rows(const uint16_t* x, const uint16_t* w, uint16
         y[(long)(r0 + lane) * m.yr + head * m.yh + col] = f32_to_bf16(mine);
     if (CH::on) r4d_chain_done();
 }
+
+/* GFX12 BF16 WMMA prefill paths for mla_project (absorb and expand).
+ * Each block has 4 wave32s (128 threads) computing a 64-row (m) x 64-col output tile for one head.
+ * Using A = output-column tile (16 cols/wave) and B = input-row tile (4 x 16 rows), each wave's
+ * wmma_f32_16x16x16_bf16_w32_gfx12 produces 8 contiguous output columns per row so global stores
+ * are single 128-bit coalesced writes. */
+using mla_v8s = short __attribute__((ext_vector_type(8)));
+using mla_v8f = float __attribute__((ext_vector_type(8)));
+
+template <int HD, class CH = R4dUnchained>
+__global__ __launch_bounds__(128) void project_absorb_wmma(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+    uint16_t* __restrict__ y, ProjectMeta m) {
+    if constexpr (CH::on) r4d_chain_wait();
+    constexpr int kPitch = 24; /* 16 + 8 bf16 padding to avoid LDS bank conflicts */
+    const int col0 = (int)blockIdx.x * 64;
+    const int head = (int)blockIdx.y;
+    const int m0   = (int)blockIdx.z * 64;
+    const int tid  = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int n = lane & 15, hh = lane >> 4;
+    const uint16_t* const wh = w + ((long)head * m.w_stride + m.w_offset) * m.wp + col0;
+
+    __shared__ __align__(16) uint16_t s_wt[64 * kPitch];
+    mla_v8f acc[4];
+#pragma unroll
+    for (int mr = 0; mr < 4; ++mr)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[mr][e] = 0.0f;
+
+    for (int k0 = 0; k0 < HD; k0 += 16) {
+        /* Load w[k0..k0+15, col0..col0+63] and transpose into s_wt[64, 16] (padded). */
+        const int r = tid >> 3;          /* 0..15 (k offset) */
+        const int q = tid & 7;           /* 0..7  (8-col chunk) */
+        const uint4 v = *(const uint4*)(wh + (long)(k0 + r) * m.wp + 8 * q);
+        const unsigned u4[4] = { v.x, v.y, v.z, v.w };
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            s_wt[(8 * q + 2 * i) * kPitch + r]     = (uint16_t)(u4[i] & 0xffffu);
+            s_wt[(8 * q + 2 * i + 1) * kPitch + r] = (uint16_t)(u4[i] >> 16);
+        }
+        __syncthreads();
+
+        const mla_v8s af = __builtin_bit_cast(
+            mla_v8s, *(const uint4*)(s_wt + (wave * 16 + n) * kPitch + 8 * hh));
+#pragma unroll
+        for (int mr = 0; mr < 4; ++mr) {
+            const int row = m0 + mr * 16 + n;
+            mla_v8s bf;
+            if (row < m.rows) {
+                bf = __builtin_bit_cast(
+                    mla_v8s, *(const uint4*)(x + (long)row * m.xr + (long)head * m.xh + k0 + 8 * hh));
+            } else {
+                const uint4 z = make_uint4(0, 0, 0, 0);
+                bf = __builtin_bit_cast(mla_v8s, z);
+            }
+            acc[mr] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af, bf, acc[mr]);
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mr = 0; mr < 4; ++mr) {
+        const int row = m0 + mr * 16 + n;
+        if (row < m.rows) {
+            uint16_t* op = y + (long)row * m.yr + (long)head * m.yh + col0 + wave * 16 + 8 * hh;
+            *(uint4*)op = make_uint4(
+                (unsigned)f32_to_bf16(acc[mr][0]) | (unsigned)f32_to_bf16(acc[mr][1]) << 16,
+                (unsigned)f32_to_bf16(acc[mr][2]) | (unsigned)f32_to_bf16(acc[mr][3]) << 16,
+                (unsigned)f32_to_bf16(acc[mr][4]) | (unsigned)f32_to_bf16(acc[mr][5]) << 16,
+                (unsigned)f32_to_bf16(acc[mr][6]) | (unsigned)f32_to_bf16(acc[mr][7]) << 16);
+        }
+    }
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+template <int HD, class CH = R4dUnchained>
+__global__ __launch_bounds__(128) void project_expand_wmma(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+    uint16_t* __restrict__ y, ProjectMeta m) {
+    if constexpr (CH::on) r4d_chain_wait();
+    /* y[m, d] = sum_{k=0}^{511} x[m, k] * w[d, k]. Both x and w are contiguous along k, so
+     * every tile loads directly as 128-bit vector loads with zero LDS transpose. */
+    const int d0   = (int)blockIdx.x * 64;
+    const int head = (int)blockIdx.y;
+    const int m0   = (int)blockIdx.z * 64;
+    const int tid  = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int n = lane & 15, hh = lane >> 4;
+    const int d = d0 + wave * 16 + n;
+    const uint16_t* const wd = w + ((long)head * m.w_stride + m.w_offset + d) * m.wp;
+
+    mla_v8f acc[4];
+#pragma unroll
+    for (int mr = 0; mr < 4; ++mr)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[mr][e] = 0.0f;
+
+    for (int k0 = 0; k0 < 512; k0 += 16) {
+        const mla_v8s af = __builtin_bit_cast(mla_v8s, *(const uint4*)(wd + k0 + 8 * hh));
+#pragma unroll
+        for (int mr = 0; mr < 4; ++mr) {
+            const int row = m0 + mr * 16 + n;
+            mla_v8s bf;
+            if (row < m.rows) {
+                bf = __builtin_bit_cast(
+                    mla_v8s, *(const uint4*)(x + (long)row * m.xr + (long)head * m.xh + k0 + 8 * hh));
+            } else {
+                const uint4 z = make_uint4(0, 0, 0, 0);
+                bf = __builtin_bit_cast(mla_v8s, z);
+            }
+            acc[mr] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af, bf, acc[mr]);
+        }
+    }
+
+#pragma unroll
+    for (int mr = 0; mr < 4; ++mr) {
+        const int row = m0 + mr * 16 + n;
+        if (row < m.rows) {
+            uint16_t* op = y + (long)row * m.yr + (long)head * m.yh + d0 + wave * 16 + 8 * hh;
+            *(uint4*)op = make_uint4(
+                (unsigned)f32_to_bf16(acc[mr][0]) | (unsigned)f32_to_bf16(acc[mr][1]) << 16,
+                (unsigned)f32_to_bf16(acc[mr][2]) | (unsigned)f32_to_bf16(acc[mr][3]) << 16,
+                (unsigned)f32_to_bf16(acc[mr][4]) | (unsigned)f32_to_bf16(acc[mr][5]) << 16,
+                (unsigned)f32_to_bf16(acc[mr][6]) | (unsigned)f32_to_bf16(acc[mr][7]) << 16);
+        }
+    }
+    if constexpr (CH::on) r4d_chain_done();
+}
 int project_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
     RadTensor x = a->t[0], y = a->t[2];
@@ -114,9 +241,24 @@ int project_body(const RadArgs* a, RadStream stream) {
     const auto* xp = (const uint16_t*)x.data;
     const auto* wp = (const uint16_t*)w.data;
     auto* yp = (uint16_t*)y.data;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(m.rows);
+    if (m.rows >= 16 && ((uintptr_t)xp & 15) == 0 && ((uintptr_t)wp & 15) == 0 &&
+        ((uintptr_t)yp & 15) == 0 && (m.xr & 7) == 0 && (m.xh & 7) == 0 &&
+        (m.wp & 7) == 0 && (m.yr & 7) == 0 && (m.yh & 7) == 0) {
+        const unsigned mg = (unsigned)((m.rows + 63) / 64);
+        if (absorb) {
+            if (hd == 128) return R4D_EMIT(stream, (chain ? project_absorb_wmma<128, r4dchain> : project_absorb_wmma<128, R4dUnchained>), dim3(8, h, mg), dim3(128), 0, xp, wp, yp, m);
+            if (hd == 192) return R4D_EMIT(stream, (chain ? project_absorb_wmma<192, r4dchain> : project_absorb_wmma<192, R4dUnchained>), dim3(8, h, mg), dim3(128), 0, xp, wp, yp, m);
+            return R4D_EMIT(stream, (chain ? project_absorb_wmma<256, r4dchain> : project_absorb_wmma<256, R4dUnchained>), dim3(8, h, mg), dim3(128), 0, xp, wp, yp, m);
+        } else {
+            const unsigned dg = (unsigned)(hd / 64);
+            if (hd == 128) return R4D_EMIT(stream, (chain ? project_expand_wmma<128, r4dchain> : project_expand_wmma<128, R4dUnchained>), dim3(dg, h, mg), dim3(128), 0, xp, wp, yp, m);
+            if (hd == 192) return R4D_EMIT(stream, (chain ? project_expand_wmma<192, r4dchain> : project_expand_wmma<192, R4dUnchained>), dim3(dg, h, mg), dim3(128), 0, xp, wp, yp, m);
+            return R4D_EMIT(stream, (chain ? project_expand_wmma<256, r4dchain> : project_expand_wmma<256, R4dUnchained>), dim3(dg, h, mg), dim3(128), 0, xp, wp, yp, m);
+        }
+    }
     /* The largest of 8, 4, 2 and 1 rows a group that the batch fills. */
     const int R = m.rows >= 8 ? 8 : m.rows >= 4 ? 4 : m.rows >= 2 ? 2 : 1;
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(m.rows);
 #define MLA_PROJECT_HD(RR, HD)                                                                     \
     do {                                                                                           \
         const unsigned groups = (unsigned)((m.rows + RR - 1) / RR);                                \
