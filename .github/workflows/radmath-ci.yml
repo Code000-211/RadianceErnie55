@@ -40,7 +40,7 @@ jobs:
       - name: Install Python dependencies
         run: |
           python3 -m pip install --upgrade pip
-          python3 -m pip install z3-solver lightgbm numpy pyyaml
+          python3 -m pip install z3-solver lightgbm numpy pyyaml ml-dtypes scipy sympy
 
       - name: Run radmath.libr4d_audit (23/23 proofs) & R9700 config prior audit
         run: |
@@ -94,14 +94,14 @@ jobs:
           path: radiance-rdna4-isa-suite
           fetch-depth: 1
 
-      - name: Set up Python venv (z3, lightgbm, numpy, pyyaml)
+      - name: Set up Python venv (z3, lightgbm, numpy, pyyaml, ml-dtypes, scipy, sympy)
         shell: bash
         run: |
           apt-get update -qq
           apt-get install -y -qq python3-venv python3-pip git >/dev/null
           python3 -m venv /tmp/radmath-venv
           /tmp/radmath-venv/bin/pip install --quiet --upgrade pip
-          /tmp/radmath-venv/bin/pip install --quiet z3-solver lightgbm numpy pyyaml
+          /tmp/radmath-venv/bin/pip install --quiet z3-solver lightgbm numpy pyyaml ml-dtypes scipy sympy
 
       - name: Compile changed .hip units to GFX1201 ASM & run radisa + LightGBM SoL gate
         shell: bash
