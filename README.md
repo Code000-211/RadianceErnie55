@@ -24,7 +24,7 @@ File: [`configs/ernie55_2x_r9700_c1_200k.yaml`](configs/ernie55_2x_r9700_c1_200k
 server:
   host: 127.0.0.1
   port: 8000
-  kernels: libr4d,spechub,libavx,libgeneric
+  kernels: libr4d_ernie55,spechub,libavx,libgeneric
 models:
   ernie55-u21:
     model: /path/to/ernie55-u21/ernie55-u21.rad
@@ -33,7 +33,8 @@ models:
     max-num-seqs: 1
     max-num-batched-tokens: 4096
     checkpoint-interval: 4096
-    kv-cache-dtype: i8
+    # Default to bf16 KV cache (preserves full DSpark acceptance); set i8 as opt-in for high-concurrency memory saving.
+    kv-cache-dtype: bf16
     placement: expert_tiered
     draft-expert-placement: auto
     host-pool-mib: 112640
@@ -44,13 +45,18 @@ models:
     prefix-cache-ttl: 0
     num-speculative-tokens: 7
     draft-hybrid: on
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0.65
 ```
 
 **Why these settings matter:**
-- **`max-num-batched-tokens: 4096` + `checkpoint-interval: 4096`:** Radiance splits prefill steps at the HCA linear-state `checkpoint-interval` (`2048` by default) *before* checking the token budget. Raising both together unlocks full `4096`-token WMMA prefill chunks (cutting PCIe expert streaming passes in half) while Radiance's multilevel arena automatically lends `4.01 GiB` back to the resident VRAM expert slab during Decode.
-- **`placement: expert_tiered` + `copyless-residents: true` + `host-pool-mib: 112640`:** Keeps `25.59 GiB`/card of trunk + hot experts in VRAM and pins the remaining `33.95 GiB`/rank of routed experts in host RAM (`0 B` disk tier, zero device-to-host eviction copies).
-- **`kv-cache-dtype: i8`:** Holds the entire `200,000`-token KV + HCA state pool in just **`1.03 GiB` VRAM per card**, maximizing resident VRAM experts.
-- **`num-speculative-tokens: 7` + `draft-hybrid: on` + `draft-expert-placement: auto` (`vram` on `TP=4`):** Uses the bundled DSpark block-7 drafter without allocating multi-gigabyte host n-gram tables. On `2× R9700` (`64 GiB`), `auto` lets the `heat` engine dynamically balance all `4,403` movable VRAM slab slots across the joint hot set of Trunk + DSpark experts; on `4× R9700` (`128 GiB`), the new `draft-expert-placement: vram` option pins all DSpark experts (`~1.70 GiB`/rank) permanently in VRAM.
+- **`max-num-batched-tokens: 4096` + `checkpoint-interval: 4096`:** Radiance splits prefill steps at the HCA linear-state `checkpoint-interval` (`2048` by default) *before* checking the token budget. Raising both together unlocks full `4096`-token WMMA prefill chunks (cutting PCIe expert streaming passes in half) while Radiance's multilevel arena automatically lends unused activation memory back to the resident VRAM expert slab during Decode.
+- **`placement: expert_tiered` + `copyless-residents: true` + `host-pool-mib: 112640`:** Keeps `~26.48 GiB`/card of trunk + hot experts (`21.20 GiB/card` resident experts after arena compaction) in VRAM and pins the remaining `33.01 GiB`/rank of routed experts in host RAM (`0 B` disk tier, zero device-to-host eviction copies).
+- **`kv-cache-dtype: bf16`:** Preserves full DSpark block-7 draft acceptance (`1.67 GiB` VRAM/card for `200k` context; `kv-cache-dtype: i8` is opt-in for high-concurrency memory savings).
+- **`tp-wire: exact`:** 100% lossless TP AllReduce (uses lossless `coded_u4` DPP16 / exact wire paths).
+- **`num-speculative-tokens: 7` + `draft-hybrid: on` + `draft-coupling: on` + `draft-verify: traversal` + `draft-depth: adaptive` (`draft-depth-stop: 0.65`):** Activates the coupled `dspark_walk_topk` (`spechub`) Markov walk with Traversal Verification and confidence-gated adaptive verify depth (`+8.6%` combined decode in official `GGZ14/BetterBench`: `79.1 -> 85.9 tok/s`, `math 104.2 -> 129.0 tok/s`).
 
 ### 2. `4× R9700` (`TP=4`, `128 GiB` VRAM)
 File: [`configs/ernie55_4x_r9700_tp4_200k.yaml`](configs/ernie55_4x_r9700_tp4_200k.yaml)
@@ -59,7 +65,7 @@ File: [`configs/ernie55_4x_r9700_tp4_200k.yaml`](configs/ernie55_4x_r9700_tp4_20
 server:
   host: 127.0.0.1
   port: 8000
-  kernels: libr4d,spechub,libavx,libgeneric
+  kernels: libr4d_ernie55,spechub,libavx,libgeneric
 models:
   ernie55-u21:
     model: /path/to/ernie55-u21/ernie55-u21.rad
@@ -68,18 +74,22 @@ models:
     max-num-seqs: 1
     max-num-batched-tokens: 8192
     checkpoint-interval: 8192
-    kv-cache-dtype: i8
+    # Default to bf16 KV cache (preserves full DSpark acceptance); set i8 as opt-in for high-concurrency memory saving.
+    kv-cache-dtype: bf16
     placement: expert_tiered
     draft-expert-placement: vram
     host-pool-mib: 32768
     copyless-residents: true
     weights-disk-tier: false
-    tp-wire: ti8
-    tp-wire-min-kb: 16
+    tp-wire: exact
     prefix-cache-mib: 0
     prefix-cache-ttl: 0
     num-speculative-tokens: 7
     draft-hybrid: on
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0.65
 ```
 
 ### Build & Run (`gfx1201`)

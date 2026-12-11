@@ -17,9 +17,12 @@ models:
     host-pool-mib: 32768
     copyless-residents: true
     weights-disk-tier: false
-    tp-wire: ti8
-    tp-wire-min-kb: 16
+    tp-wire: exact
     prefix-cache-mib: 0
     prefix-cache-ttl: 0
     num-speculative-tokens: 7
     draft-hybrid: on
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0.65
