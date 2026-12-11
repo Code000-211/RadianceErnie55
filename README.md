@@ -1,4 +1,102 @@
-# radiance
+# RadianceErnie55 (RDNA4 `gfx1201` Optimized Fork)
+
+Optimized fork of [Radiance 2.9.0](https://codeberg.org/StillDeadcode/radiance) for serving **ERNIE-5.5-Flash (`ernie55-u21.rad`, 121.4 GiB: IQ8R trunk + IQR-V4 routed experts + bundled DSpark block-7 drafter)** on **AMD RDNA4 (`gfx1201`, e.g. 2× / 4× AMD Radeon AI PRO R9700 32 GiB)**.
+
+Synthesized, formally verified via Z3 (`0` bit-diffs on Decode/Verify, exact **Ozaki-BF16×3** `FP32 -> 3×BF16` decomposition + `v_wmma_f32_16x16x16_bf16` Prefill fastpaths at `max_ulp = 1`), and hardware-benchmarked with [`radmath`](https://github.com/Code000-211/radiance-rdna4-isa-suite). Full kernel & microbenchmark details live in [`ERNIE55_RDNA4.md`](ERNIE55_RDNA4.md).
+
+### Live Performance on 2× R9700 (`64 GiB` VRAM, `c=1`, `200k` Context)
+
+| Workload (`ernie55-u21.rad`, `c=1`, `max-model-len: 200000`) | Stock Radiance 2.9.0 | **RadianceErnie55 (`TP=2` Optimal)** | Speedup |
+| :--- | :---: | :---: | :---: |
+| **Prefill `3.3k` (`3,302` tok) Median** | `522.9 tok/s` (`6.31 s`) | **`1,359.9 tok/s` (`2.43 s`, `1,428.2` peak)** | **`2.60×` (`+160.1%`)** |
+| **Prefill `6.6k` (`6,578` tok) Median** | `507.0 tok/s` (`12.98 s`) | **`1,370.3 tok/s` (`4.80 s`, `1,390.2` peak)** | **`2.70×` (`+170.3%`)** |
+| **Decode (`temp=0`) Peak / Mean** | `138.5` / `99.8 tok/s` | **`147.2` / `101.0 tok/s`** (`0` bit-diff SHA) | **`+6.3%` peak** |
+| **Decode (`temp=1.0, p=0.95, k=20`) Peak / Mean** | `125.2` / `81.8 tok/s` | **`130.8` / `92.7 tok/s`** | **`+13.3%` mean** |
+
+---
+
+## Optimal ERNIE-5.5 Configurations (`c=1`, `200k` Context)
+
+### 1. `2× R9700` (`TP=2`, `64 GiB` VRAM, `>= 128–178 GiB` Host RAM)
+File: [`configs/ernie55_2x_r9700_c1_200k.yaml`](configs/ernie55_2x_r9700_c1_200k.yaml)
+
+```yaml
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,spechub,libavx,libgeneric
+models:
+  ernie55-u21:
+    model: /path/to/ernie55-u21/ernie55-u21.rad
+    tp: 2
+    max-model-len: 200000
+    max-num-seqs: 1
+    max-num-batched-tokens: 4096
+    checkpoint-interval: 4096
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 112640
+    copyless-residents: true
+    weights-disk-tier: false
+    tp-wire: wht6
+    tp-wire-min-kb: 16
+    prefix-cache-mib: 0
+    prefix-cache-ttl: 0
+    num-speculative-tokens: 7
+    draft-hybrid: on
+```
+
+**Why these settings matter:**
+- **`max-num-batched-tokens: 4096` + `checkpoint-interval: 4096`:** Radiance splits prefill steps at the HCA linear-state `checkpoint-interval` (`2048` by default) *before* checking the token budget. Raising both together unlocks full `4096`-token WMMA prefill chunks (cutting PCIe expert streaming passes in half) while Radiance's multilevel arena automatically lends `4.01 GiB` back to the resident VRAM expert slab during Decode.
+- **`placement: expert_tiered` + `copyless-residents: true` + `host-pool-mib: 112640`:** Keeps `25.59 GiB`/card of trunk + hot experts in VRAM and pins the remaining `33.95 GiB`/rank of routed experts in host RAM (`0 B` disk tier, zero device-to-host eviction copies).
+- **`kv-cache-dtype: i8`:** Holds the entire `200,000`-token KV + HCA state pool in just **`1.03 GiB` VRAM per card**, maximizing resident VRAM experts.
+- **`num-speculative-tokens: 7` + `draft-hybrid: on` (no `ngram` sidecar):** Uses the bundled DSpark block-7 drafter without allocating multi-gigabyte host n-gram tables.
+
+### 2. `4× R9700` (`TP=4`, `128 GiB` VRAM)
+File: [`configs/ernie55_4x_r9700_tp4_200k.yaml`](configs/ernie55_4x_r9700_tp4_200k.yaml)
+
+```yaml
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,spechub,libavx,libgeneric
+models:
+  ernie55-u21:
+    model: /path/to/ernie55-u21/ernie55-u21.rad
+    tp: 4
+    max-model-len: 200000
+    max-num-seqs: 1
+    max-num-batched-tokens: 8192
+    checkpoint-interval: 8192
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 32768
+    copyless-residents: true
+    weights-disk-tier: false
+    tp-wire: ti8
+    tp-wire-min-kb: 16
+    prefix-cache-mib: 0
+    prefix-cache-ttl: 0
+    num-speculative-tokens: 7
+    draft-hybrid: on
+```
+
+### Build & Run (`gfx1201`)
+
+```sh
+cmake -S . -B build_gfx1201 -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DRAD_GPU_TARGETS='gfx1201'
+ninja -C build_gfx1201
+
+export RADIANCE_HOME=$PWD/build_gfx1201/radiance_home
+build_gfx1201/bin/radiance --check --config configs/ernie55_2x_r9700_c1_200k.yaml
+build_gfx1201/bin/radiance --config configs/ernie55_2x_r9700_c1_200k.yaml
+```
+
+---
+
+# Upstream Radiance Overview
 
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
 
