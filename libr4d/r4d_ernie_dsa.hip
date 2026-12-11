@@ -1030,25 +1030,35 @@ __global__ __launch_bounds__((HEADS / 16) * 256) R4D_WAVES(I8_KV ? 8 : 6) void m
     constexpr int kWaves = kHG * 8;              /* 8 or 16 */
     constexpr int kD    = r4d_lmqa::kD;          /* 512 */
     constexpr int kDQ   = 64;                    /* 8 slices x 64 dims */
-    constexpr int kVS   = 32;                    /* bytes per dim row of V^T: 16 f16, XOR-swizzled */
+    constexpr int kVS   = 32;                    /* bytes per dim row of bf16 V^T: 16 f16, XOR-swizzled */
+    constexpr int kGrpB8 = 8 * 16 + 8;           /* 136 B per 8-dim group of i8 V^T (0-conflict ds_load_b64) */
     constexpr int DK    = kD + ROPE;             /* 512 or 576 */
     constexpr int kKS8  = DK + 8;                /* 520 or 584 B/key (odd*8 -> 0-conflict ds_read_b64) */
     constexpr int kKS16 = DK * 2 + 16;           /* 1040 or 1168 B/key (bf16 KV) */
+    /* For i8 KV at H=16 (TP4), i8 V^T (8.5 KiB) + s_k8 (9.1 KiB) + unaliased s_x (8 KiB) = 25.8 KiB
+     * (< 32 KiB -> 4 WGs/WGP), eliminating the pre-s_x barrier. At H=32 (TP2), aliasing s_x over
+     * s_k8 drops LDS to 24.7 KiB (< 32 KiB -> 2x TP2 occupancy). */
+    constexpr bool kAliasKX = !(I8_KV && kHG == 1);
 
-    __shared__ union {
-        uint2  s_k8[I8_KV ? (16 * kKS8 / 8) : 1];       /*  9,344 B (i8, rope=64) */
-        uint4  s_k16[I8_KV ? 1 : (16 * kKS16 / 16)];    /* 18,688 B (bf16, rope=64) */
-        float4 s_x[kWaves * 32 * 2];                    /*  8,192 B (H=16) or 16,384 B (H=32) */
-    } u_kx;
-    __shared__ uint4  s_vt[kD * kVS / 16];              /* 16,384 B */
-    __shared__ int    s_ok[16];
-    __shared__ float  s_ks[I8_KV ? 16 : 1], s_vs[I8_KV ? 16 : 1];
+    __shared__ struct {
+        uint4  s_vt[I8_KV ? ((kD / 8) * kGrpB8 / 16) : (kD * kVS / 16)]; /* 8,704 B (i8) or 16,384 B */
+        union {
+            uint2  s_k8[I8_KV ? (16 * kKS8 / 8) : 1];       /*  9,344 B (i8, rope=64) */
+            uint4  s_k16[I8_KV ? 1 : (16 * kKS16 / 16)];    /* 18,688 B (bf16, rope=64) */
+            float4 s_x[kAliasKX ? (kWaves * 32 * 2) : 1];   /* aliased when bf16 or H=32 */
+        } u_kx;
+        float4 s_x_sep[kAliasKX ? 1 : (kWaves * 32 * 2)];   /* 8,192 B unaliased for H=16 i8 */
+        int    s_ok[16];
+        int32_t s_slots[128];                               /* 512 B batched slot-index prefetch */
+        float  s_ks[I8_KV ? 16 : 1];
+        float  s_vs[I8_KV ? 16 : 1];
+    } lds;
 
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
-    const int wave = tid >> 5;
-    const int hg   = wave >> 3;                 /* 0 (H=16) or 0..1 (H=32) */
-    const int sl   = wave & 7;                  /* 0..7 */
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int hg   = __builtin_amdgcn_readfirstlane(wave >> 3); /* 0 (H=16) or 0..1 (H=32) */
+    const int sl   = __builtin_amdgcn_readfirstlane(wave & 7);  /* 0..7 (scalar wave id) */
     const int n    = lane & 15;                 /* head-in-group 0..15 / dim 0..15 */
     const int hh   = lane >> 4;                 /* 0..1 */
     const int head = hg * 16 + n;
@@ -1059,17 +1069,39 @@ __global__ __launch_bounds__((HEADS / 16) * 256) R4D_WAVES(I8_KV ? 8 : 6) void m
     const int total = min(max(M.len[(long)r * M.ln_s], 0), M.max_sel);
     const int nkt   = total > 0 ? (total + 15) / 16 : 0;
 
-    r4d_lmqa::v8s_t qf[kDQ / 16];
+    typedef _Float16 r4d_f16x2_t __attribute__((ext_vector_type(2)));
+    auto bf16_v8_to_f16 = [](const uint4& q) __attribute__((always_inline)) -> r4d_lmqa::v8h_t {
+        const uint32_t w[4] = { q.x, q.y, q.z, q.w };
+        uint32_t out[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float f0 = __uint_as_float(w[i] << 16);
+            float f1 = __uint_as_float(w[i] & 0xffff0000u);
+            f0 = __builtin_fminf(__builtin_fmaxf(f0, -65504.0f), 65504.0f);
+            f1 = __builtin_fminf(__builtin_fmaxf(f1, -65504.0f), 65504.0f);
+            out[i] = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(f0, f1));
+        }
+        return __builtin_bit_cast(r4d_lmqa::v8h_t, make_uint4(out[0], out[1], out[2], out[3]));
+    };
+
+    r4d_lmqa::v8s_t qf[I8_KV ? 1 : (kDQ / 16)];
     r4d_lmqa::v8s_t qr_f;
+    r4d_lmqa::v8h_t qf_h[I8_KV ? (kDQ / 16) : 1];
+    r4d_lmqa::v8h_t qr_h;
     {
         const uint16_t* qp = C.q + (long)r * C.q_r + (long)head * C.q_h + sl * kDQ + 8 * hh;
 #pragma unroll
-        for (int c = 0; c < kDQ / 16; ++c)
-            qf[c] = __builtin_bit_cast(r4d_lmqa::v8s_t, *(const uint4*)(qp + c * 16));
+        for (int c = 0; c < kDQ / 16; ++c) {
+            const uint4 qv = *(const uint4*)(qp + c * 16);
+            if constexpr (I8_KV) qf_h[c] = bf16_v8_to_f16(qv);
+            else                 qf[c]   = __builtin_bit_cast(r4d_lmqa::v8s_t, qv);
+        }
         if constexpr (ROPE != 0) {
             if (sl < 4) {
                 const uint16_t* rp = C.q_rope + (long)r * C.qr_r + (long)head * C.qr_h + sl * 16 + 8 * hh;
-                qr_f = __builtin_bit_cast(r4d_lmqa::v8s_t, *(const uint4*)rp);
+                const uint4 rv = *(const uint4*)rp;
+                if constexpr (I8_KV) qr_h = bf16_v8_to_f16(rv);
+                else                 qr_f = __builtin_bit_cast(r4d_lmqa::v8s_t, rv);
             }
         }
     }
@@ -1083,26 +1115,28 @@ __global__ __launch_bounds__((HEADS / 16) * 256) R4D_WAVES(I8_KV ? 8 : 6) void m
     const float sscale = C.scale * 1.4426950408889634f;
     float m = -__builtin_inff(), l = 0.0f;
 
-    unsigned char* kb = (unsigned char*)&u_kx;
-    unsigned char* vb = (unsigned char*)s_vt;
-    const int kp  = sl;                         /* wave owns 1 key pair -> 256B coalesced + scalar key_at */
+    unsigned char* kb = (unsigned char*)&lds.u_kx;
+    unsigned char* vb = (unsigned char*)lds.s_vt;
+    float4* const sx_ptr = kAliasKX ? lds.u_kx.s_x : lds.s_x_sep;
+    const int kp  = sl;                         /* scalar wave id: 256B coalesced + scalar slot lookup */
     const int ch0 = (kHG == 1) ? lane : (hg * 32 + lane);  /* H=16: 0..31; H=32: 0..63 across 2 groups */
     const int ch1 = lane + 32;                  /* used only when kHG == 1 */
-    const int rot = lane & 3;                   /* 0..3: spread s_vt writes across bank groups */
-    const int rhi = (lane >> 2) & 1;            /* 0..1: flip low/high 4 dims -> 8 distinct banks */
-    const int v_phys_hh = hh ^ ((n >> 2) & 1);  /* zero-conflict ds_read_b128 swizzle on s_vt */
-    const unsigned char* va = vb + (sl * kDQ + n) * kVS + v_phys_hh * 16;
-    unsigned* vt_base0 = (unsigned*)(vb + (ch0 * 8) * kVS);
-    unsigned* vt_base1 = (unsigned*)(vb + (ch1 * 8) * kVS);
+    const int rot = lane & 3;                   /* used only for bf16 KV */
+    const int rhi = (lane >> 2) & 1;            /* used only for bf16 KV */
+    const int v_phys_hh = hh ^ ((n >> 2) & 1);  /* used only for bf16 KV */
+    const unsigned char* va = I8_KV
+        ? (vb + (sl * 8 + (n >> 3)) * kGrpB8 + (n & 7) * 16 + hh * 8)
+        : (vb + (sl * kDQ + n) * kVS + v_phys_hh * 16);
+    constexpr int kVaStep = I8_KV ? (2 * kGrpB8) : (16 * kVS);
+    unsigned* vt_base0 = (unsigned*)(vb + (I8_KV ? (ch0 * kGrpB8) : ((ch0 * 8) * kVS)));
+    unsigned* vt_base1 = (unsigned*)(vb + (I8_KV ? (ch1 * kGrpB8) : ((ch1 * 8) * kVS)));
 
     using PrefT = std::conditional_t<I8_KV, uint2, r4d_u32x4>;
     PrefT pa0, pb0, pa1, pb1, pa2, pb2;
     bool oka = false, okb = false;
-    float ksa = 0.0f, vsa = 0.0f, ksb = 0.0f, vsb = 0.0f;
+    uint32_t sca = 0u, scb = 0u;
 
-    auto key_at = [&](int k) __attribute__((always_inline)) -> const K* {
-        if (k >= total) return nullptr;
-        const int32_t sl_v = srow[(long)k * M.sl_c];
+    auto slot_ptr = [&](int32_t sl_v) __attribute__((always_inline)) -> const K* {
         if (sl_v < 0 || sl_v >= M.max_slots) return nullptr;
         const long pg = (M.bs_shift >= 0) ? (long)(sl_v >> M.bs_shift) : (long)(sl_v / M.bs);
         const long of = (M.bs_shift >= 0) ? (long)(sl_v & M.bs_mask)  : (long)(sl_v % M.bs);
@@ -1114,18 +1148,31 @@ __global__ __launch_bounds__((HEADS / 16) * 256) R4D_WAVES(I8_KV ? 8 : 6) void m
         return make_uint2(up[0], up[1]);
     };
 
-    auto unpack_u2_bf16 = [](uint2 u) __attribute__((always_inline)) -> r4d_lmqa::v8s_t {
-        const r4d_u32x4 b = {
-            r4d_lmqa::lmqa_i8x2_bf16<false>(u.x), r4d_lmqa::lmqa_i8x2_bf16<true>(u.x),
-            r4d_lmqa::lmqa_i8x2_bf16<false>(u.y), r4d_lmqa::lmqa_i8x2_bf16<true>(u.y)
+    /* Exact int8x8 -> f16x8 via IEEE-754 magic bias 1024.0h (0x6400 | (x ^ 0x80)) + (-1152.0h):
+     * 10 single-cycle VALU instructions instead of 24 (zero v_bfe_i32 / v_cvt_f32_i32). */
+    auto unpack_u2_f16 = [](uint2 u) __attribute__((always_inline)) -> r4d_lmqa::v8h_t {
+        const uint32_t w0 = u.x ^ 0x80808080u;
+        const uint32_t w1 = u.y ^ 0x80808080u;
+        const r4d_f16x2_t bias = { (_Float16)-1152.0f, (_Float16)-1152.0f };
+        const r4d_f16x2_t h0 = __builtin_bit_cast(r4d_f16x2_t, __builtin_amdgcn_perm(0x00006464u, w0, 0x05010400u)) + bias;
+        const r4d_f16x2_t h1 = __builtin_bit_cast(r4d_f16x2_t, __builtin_amdgcn_perm(0x00006464u, w0, 0x05030402u)) + bias;
+        const r4d_f16x2_t h2 = __builtin_bit_cast(r4d_f16x2_t, __builtin_amdgcn_perm(0x00006464u, w1, 0x05010400u)) + bias;
+        const r4d_f16x2_t h3 = __builtin_bit_cast(r4d_f16x2_t, __builtin_amdgcn_perm(0x00006464u, w1, 0x05030402u)) + bias;
+        const r4d_u32x4 pack = {
+            __builtin_bit_cast(uint32_t, h0), __builtin_bit_cast(uint32_t, h1),
+            __builtin_bit_cast(uint32_t, h2), __builtin_bit_cast(uint32_t, h3)
         };
-        return __builtin_bit_cast(r4d_lmqa::v8s_t, b);
+        return __builtin_bit_cast(r4d_lmqa::v8h_t, pack);
     };
 
+    /* Read pre-staged slot indices from lds.s_slots (zero dependent global-load stall) and
+     * issue all KV payload + raw uint32 scale loads back-to-back so they overlap QK^T + PV. */
     auto fetch = [&](int kt) __attribute__((always_inline)) {
-        const int k = kt * 16 + 2 * kp;
-        const K* ra = key_at(k);
-        const K* rb = key_at(k + 1);
+        const int sb = (kt & 7) * 16 + 2 * kp;
+        const int32_t sla = __builtin_amdgcn_readfirstlane(lds.s_slots[sb]);
+        const int32_t slb = __builtin_amdgcn_readfirstlane(lds.s_slots[sb + 1]);
+        const K* ra = slot_ptr(sla);
+        const K* rb = slot_ptr(slb);
         oka = ra != nullptr;
         okb = rb != nullptr;
         if constexpr (I8_KV) {
@@ -1136,24 +1183,16 @@ __global__ __launch_bounds__((HEADS / 16) * 256) R4D_WAVES(I8_KV ? 8 : 6) void m
                 pa1 = ra ? load_i8_u2(ra + ch1 * 8) : z;
                 pb1 = rb ? load_i8_u2(rb + ch1 * 8) : z;
             }
-            if (ch0 == 0) {
-                if (ra) {
-                    const uint16_t* sp = (const uint16_t*)(ra + kD + ROPE);
-                    ksa = r4d_lmqa::lmqa_f16_f32(sp[0]);
-                    vsa = r4d_lmqa::lmqa_f16_f32(sp[1]);
-                } else { ksa = vsa = 0.0f; }
-                if (rb) {
-                    const uint16_t* sp = (const uint16_t*)(rb + kD + ROPE);
-                    ksb = r4d_lmqa::lmqa_f16_f32(sp[0]);
-                    vsb = r4d_lmqa::lmqa_f16_f32(sp[1]);
-                } else { ksb = vsb = 0.0f; }
-            }
             if constexpr (ROPE != 0) {
                 if (hg == 0 && lane < 8) {
                     const int ch2 = 64 + lane;
                     pa2 = ra ? load_i8_u2(ra + ch2 * 8) : z;
                     pb2 = rb ? load_i8_u2(rb + ch2 * 8) : z;
                 }
+            }
+            if (ch0 == 0) {
+                sca = ra ? *(const uint32_t*)(ra + kD + ROPE) : 0u;
+                scb = rb ? *(const uint32_t*)(rb + kD + ROPE) : 0u;
             }
         } else {
             const r4d_u32x4 z = {0u, 0u, 0u, 0u};
@@ -1175,20 +1214,24 @@ __global__ __launch_bounds__((HEADS / 16) * 256) R4D_WAVES(I8_KV ? 8 : 6) void m
 
     auto store_vt = [&](const PrefT& a, const PrefT& b, unsigned* base)
         __attribute__((always_inline)) {
-        unsigned d[8];
         if constexpr (I8_KV) {
-            const unsigned ua[2] = {a.x, a.y};
-            const unsigned ub[2] = {b.x, b.y};
-#pragma unroll
-            for (int w = 0; w < 2; ++w) {
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const float fa = (float)(int)(int8_t)((ua[w] >> (j * 8)) & 0xffu);
-                    const float fb = (float)(int)(int8_t)((ub[w] >> (j * 8)) & 0xffu);
-                    d[w * 4 + j] = __builtin_bit_cast(unsigned, __builtin_amdgcn_cvt_pkrtz(fa, fb));
-                }
-            }
+            /* Transpose 2 keys x 8 dims of raw int8 into s_vt_i8 (4 v_perm_b32, 8 uint16 stores):
+             * halves V^T LDS footprint and defers int8->f16 unpack to PV where it overlaps WMMA. */
+            const uint32_t ab01 = __builtin_amdgcn_perm(b.x, a.x, 0x05010400u);
+            const uint32_t ab23 = __builtin_amdgcn_perm(b.x, a.x, 0x07030602u);
+            const uint32_t ab45 = __builtin_amdgcn_perm(b.y, a.y, 0x05010400u);
+            const uint32_t ab67 = __builtin_amdgcn_perm(b.y, a.y, 0x07030602u);
+            uint16_t* b16 = reinterpret_cast<uint16_t*>(base);
+            b16[0 * 8 + kp] = (uint16_t)(ab01 & 0xffffu);
+            b16[1 * 8 + kp] = (uint16_t)(ab01 >> 16);
+            b16[2 * 8 + kp] = (uint16_t)(ab23 & 0xffffu);
+            b16[3 * 8 + kp] = (uint16_t)(ab23 >> 16);
+            b16[4 * 8 + kp] = (uint16_t)(ab45 & 0xffffu);
+            b16[5 * 8 + kp] = (uint16_t)(ab45 >> 16);
+            b16[6 * 8 + kp] = (uint16_t)(ab67 & 0xffffu);
+            b16[7 * 8 + kp] = (uint16_t)(ab67 >> 16);
         } else {
+            unsigned d[8];
             const unsigned ia[4] = {a[0], a[1], a[2], a[3]};
             const unsigned ib[4] = {b[0], b[1], b[2], b[3]};
 #pragma unroll
@@ -1198,31 +1241,45 @@ __global__ __launch_bounds__((HEADS / 16) * 256) R4D_WAVES(I8_KV ? 8 : 6) void m
                 d[2 * q + 1] = r4d_lmqa::lmqa_f16_bits(__uint_as_float(ia[q] & 0xffff0000u)) |
                                r4d_lmqa::lmqa_f16_bits(__uint_as_float(ib[q] & 0xffff0000u)) << 16;
             }
-        }
-        /* Write all 8 dims with swizzled column (kp ^ (dim & 4)) and 8-way lane rotation. */
-        const int col0 = kp;
-        const int col1 = kp ^ 4;
+            const int col0 = kp;
+            const int col1 = kp ^ 4;
 #pragma unroll
-        for (int t = 0; t < 4; ++t) {
-            const int idx0 = (t + rot) & 3;
-            const unsigned lo = (rot == 0) ? d[t]
-                              : (rot == 1) ? d[(t + 1) & 3]
-                              : (rot == 2) ? d[(t + 2) & 3]
-                                           : d[(t + 3) & 3];
-            const unsigned hi = (rot == 0) ? d[4 + t]
-                              : (rot == 1) ? d[4 + ((t + 1) & 3)]
-                              : (rot == 2) ? d[4 + ((t + 2) & 3)]
-                                           : d[4 + ((t + 3) & 3)];
-            const int dst_a = (rhi ? (4 + idx0) : idx0) * (kVS / 4) + (rhi ? col1 : col0);
-            const int dst_b = (rhi ? idx0 : (4 + idx0)) * (kVS / 4) + (rhi ? col0 : col1);
-            base[dst_a] = rhi ? hi : lo;
-            base[dst_b] = rhi ? lo : hi;
+            for (int t = 0; t < 4; ++t) {
+                const int idx0 = (t + rot) & 3;
+                const unsigned lo = (rot == 0) ? d[t]
+                                  : (rot == 1) ? d[(t + 1) & 3]
+                                  : (rot == 2) ? d[(t + 2) & 3]
+                                               : d[(t + 3) & 3];
+                const unsigned hi = (rot == 0) ? d[4 + t]
+                                  : (rot == 1) ? d[4 + ((t + 1) & 3)]
+                                  : (rot == 2) ? d[4 + ((t + 2) & 3)]
+                                               : d[4 + ((t + 3) & 3)];
+                const int dst_a = (rhi ? (4 + idx0) : idx0) * (kVS / 4) + (rhi ? col1 : col0);
+                const int dst_b = (rhi ? idx0 : (4 + idx0)) * (kVS / 4) + (rhi ? col0 : col1);
+                base[dst_a] = rhi ? hi : lo;
+                base[dst_b] = rhi ? lo : hi;
+            }
         }
     };
 
-    if (nkt > 0) fetch(0);
-    for (int kt = 0; kt < nkt; ++kt) {
+    const float* const sc0 = (sl < (ROPE ? 5 : 4)) ? lds.s_ks : lds.s_vs;
+    const float* const sc1 = (sl < 4)              ? lds.s_ks : lds.s_vs;
+
+    int32_t sl_pref = -1;
+    if (nkt > 0) {
+        if (tid < 128)
+            lds.s_slots[tid] = (tid < total) ? srow[(long)tid * M.sl_c] : -1;
         lds_barrier();
+        fetch(0);
+    }
+    for (int kt = 0; kt < nkt; ++kt) {
+        if ((kt & 7) == 0 && kt + 8 < nkt && tid < 128) {
+            const int kn = (kt + 8) * 16 + tid;
+            sl_pref = (kn < total) ? srow[(long)kn * M.sl_c] : -1;
+        }
+        lds_barrier();
+        if ((kt & 7) == 7 && kt + 1 < nkt && tid < 128)
+            lds.s_slots[tid] = sl_pref;
         if constexpr (I8_KV) {
             *(uint2*)(kb + (2 * kp) * kKS8 + ch0 * 8)     = pa0;
             *(uint2*)(kb + (2 * kp + 1) * kKS8 + ch0 * 8) = pb0;
@@ -1253,13 +1310,13 @@ __global__ __launch_bounds__((HEADS / 16) * 256) R4D_WAVES(I8_KV ? 8 : 6) void m
             }
         }
         if (ch0 == 0) {
-            s_ok[2 * kp]     = oka;
-            s_ok[2 * kp + 1] = okb;
+            lds.s_ok[2 * kp]     = oka;
+            lds.s_ok[2 * kp + 1] = okb;
             if constexpr (I8_KV) {
-                s_ks[2 * kp]     = ksa;
-                s_vs[2 * kp]     = vsa;
-                s_ks[2 * kp + 1] = ksb;
-                s_vs[2 * kp + 1] = vsb;
+                lds.s_ks[2 * kp]     = r4d_lmqa::lmqa_f16_f32((uint16_t)(sca & 0xffffu));
+                lds.s_vs[2 * kp]     = r4d_lmqa::lmqa_f16_f32((uint16_t)(sca >> 16));
+                lds.s_ks[2 * kp + 1] = r4d_lmqa::lmqa_f16_f32((uint16_t)(scb & 0xffffu));
+                lds.s_vs[2 * kp + 1] = r4d_lmqa::lmqa_f16_f32((uint16_t)(scb >> 16));
             }
         }
         store_vt(pa0, pb0, vt_base0);
@@ -1267,50 +1324,58 @@ __global__ __launch_bounds__((HEADS / 16) * 256) R4D_WAVES(I8_KV ? 8 : 6) void m
         lds_barrier();
         if (kt + 1 < nkt) fetch(kt + 1);
 
+        /* Hoist scale vector loads once per tile and reuse across both QK^T and PV. */
+        float sc0v[8], sc1v[8];
+        if constexpr (I8_KV) {
+            const float4 a0 = *(const float4*)(sc0 + 8 * hh);
+            const float4 a1 = *(const float4*)(sc0 + 8 * hh + 4);
+            sc0v[0] = a0.x; sc0v[1] = a0.y; sc0v[2] = a0.z; sc0v[3] = a0.w;
+            sc0v[4] = a1.x; sc0v[5] = a1.y; sc0v[6] = a1.z; sc0v[7] = a1.w;
+            if (ROPE != 0 && sl == 4) {
+                const float4 b0 = *(const float4*)(sc1 + 8 * hh);
+                const float4 b1 = *(const float4*)(sc1 + 8 * hh + 4);
+                sc1v[0] = b0.x; sc1v[1] = b0.y; sc1v[2] = b0.z; sc1v[3] = b0.w;
+                sc1v[4] = b1.x; sc1v[5] = b1.y; sc1v[6] = b1.z; sc1v[7] = b1.w;
+            } else {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) sc1v[e] = sc0v[e];
+            }
+        }
+
         /* ---- S^T partial over this wave's 64-dim slice (+ 16 RoPE dims on waves 0..3) */
         r4d_lmqa::v8f_t sacc;
 #pragma unroll
         for (int e = 0; e < 8; ++e) sacc[e] = 0.0f;
         if constexpr (I8_KV) {
             const unsigned char* ka = kb + n * kKS8 + (sl * kDQ + 8 * hh);
-            if (sl < 4) {
+            r4d_lmqa::v8f_t s1;
 #pragma unroll
-                for (int c = 0; c < kDQ / 16; ++c)
-                    sacc = r4d_lmqa::lmqa_wmma_bf16(
-                        unpack_u2_bf16(*(const uint2*)(ka + c * 16)), qf[c], sacc);
+            for (int e = 0; e < 8; ++e) s1[e] = 0.0f;
 #pragma unroll
-                for (int e = 0; e < 8; ++e) sacc[e] *= s_ks[8 * hh + e];
-                if constexpr (ROPE != 0) {
+            for (int c = 0; c < 2; ++c)
+                sacc = r4d_lmqa::lmqa_wmma_f16(
+                    unpack_u2_f16(*(const uint2*)(ka + c * 16)), qf_h[c], sacc);
+#pragma unroll
+            for (int c = 2; c < kDQ / 16; ++c)
+                s1 = r4d_lmqa::lmqa_wmma_f16(
+                    unpack_u2_f16(*(const uint2*)(ka + c * 16)), qf_h[c], s1);
+#pragma unroll
+            for (int e = 0; e < 8; ++e)
+                sacc[e] = sacc[e] * sc0v[e] + s1[e] * sc1v[e];
+            if constexpr (ROPE != 0) {
+                if (sl < 4) {
                     r4d_lmqa::v8f_t sr;
 #pragma unroll
                     for (int e = 0; e < 8; ++e) sr[e] = 0.0f;
                     const unsigned char* kr = kb + n * kKS8 + (kD + sl * 16 + 8 * hh);
-                    sr = r4d_lmqa::lmqa_wmma_bf16(unpack_u2_bf16(*(const uint2*)kr), qr_f, sr);
-#pragma unroll
-                    for (int e = 0; e < 8; ++e) sacc[e] += sr[e] * s_vs[8 * hh + e];
+                    sr = r4d_lmqa::lmqa_wmma_f16(unpack_u2_f16(*(const uint2*)kr), qr_h, sr);
+                    const float4 v0 = *(const float4*)(lds.s_vs + 8 * hh);
+                    const float4 v1 = *(const float4*)(lds.s_vs + 8 * hh + 4);
+                    sacc[0] += sr[0] * v0.x; sacc[1] += sr[1] * v0.y;
+                    sacc[2] += sr[2] * v0.z; sacc[3] += sr[3] * v0.w;
+                    sacc[4] += sr[4] * v1.x; sacc[5] += sr[5] * v1.y;
+                    sacc[6] += sr[6] * v1.z; sacc[7] += sr[7] * v1.w;
                 }
-            } else if (ROPE != 0 && sl == 4) {
-                r4d_lmqa::v8f_t s1;
-#pragma unroll
-                for (int e = 0; e < 8; ++e) s1[e] = 0.0f;
-#pragma unroll
-                for (int c = 0; c < 2; ++c)
-                    sacc = r4d_lmqa::lmqa_wmma_bf16(
-                        unpack_u2_bf16(*(const uint2*)(ka + c * 16)), qf[c], sacc);
-#pragma unroll
-                for (int c = 2; c < kDQ / 16; ++c)
-                    s1 = r4d_lmqa::lmqa_wmma_bf16(
-                        unpack_u2_bf16(*(const uint2*)(ka + c * 16)), qf[c], s1);
-#pragma unroll
-                for (int e = 0; e < 8; ++e)
-                    sacc[e] = sacc[e] * s_ks[8 * hh + e] + s1[e] * s_vs[8 * hh + e];
-            } else {
-#pragma unroll
-                for (int c = 0; c < kDQ / 16; ++c)
-                    sacc = r4d_lmqa::lmqa_wmma_bf16(
-                        unpack_u2_bf16(*(const uint2*)(ka + c * 16)), qf[c], sacc);
-#pragma unroll
-                for (int e = 0; e < 8; ++e) sacc[e] *= s_vs[8 * hh + e];
             }
         } else {
             const unsigned char* ka = kb + n * kKS16 + (sl * kDQ + 8 * hh) * 2;
@@ -1326,30 +1391,29 @@ __global__ __launch_bounds__((HEADS / 16) * 256) R4D_WAVES(I8_KV ? 8 : 6) void m
                 }
             }
         }
-        /* Wait for all waves to finish reading s_k before aliasing s_x onto the same LDS union. */
-        lds_barrier();
-        u_kx.s_x[(wave * 2 + 0) * 32 + lane] = make_float4(sacc[0], sacc[1], sacc[2], sacc[3]);
-        u_kx.s_x[(wave * 2 + 1) * 32 + lane] = make_float4(sacc[4], sacc[5], sacc[6], sacc[7]);
+        /* Wait for all waves to finish reading s_k only when s_x aliases s_k. */
+        if constexpr (kAliasKX) lds_barrier();
+        sx_ptr[(wave * 2 + 0) * 32 + lane] = make_float4(sacc[0], sacc[1], sacc[2], sacc[3]);
+        sx_ptr[(wave * 2 + 1) * 32 + lane] = make_float4(sacc[4], sacc[5], sacc[6], sacc[7]);
         lds_barrier();
 
         float tot[8];
 #pragma unroll
         for (int e = 0; e < 8; ++e) tot[e] = sacc[e];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            if (j != sl) {
-                const float4 a = u_kx.s_x[((hg * 8 + j) * 2 + 0) * 32 + lane];
-                const float4 b = u_kx.s_x[((hg * 8 + j) * 2 + 1) * 32 + lane];
-                tot[0] += a.x; tot[1] += a.y; tot[2] += a.z; tot[3] += a.w;
-                tot[4] += b.x; tot[5] += b.y; tot[6] += b.z; tot[7] += b.w;
-            }
+        for (int step = 1; step < 8; ++step) {
+            const int j = (sl + step) & 7;
+            const float4 a = sx_ptr[((hg * 8 + j) * 2 + 0) * 32 + lane];
+            const float4 b = sx_ptr[((hg * 8 + j) * 2 + 1) * 32 + lane];
+            tot[0] += a.x; tot[1] += a.y; tot[2] += a.z; tot[3] += a.w;
+            tot[4] += b.x; tot[5] += b.y; tot[6] += b.z; tot[7] += b.w;
         }
 
         /* ---- online softmax (log2 domain) */
         float mx = -__builtin_inff();
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            tot[e] = s_ok[8 * hh + e] ? tot[e] * sscale : -__builtin_inff();
+            tot[e] = lds.s_ok[8 * hh + e] ? tot[e] * sscale : -__builtin_inff();
             mx = __builtin_fmaxf(mx, tot[e]);
         }
         mx = __builtin_fmaxf(mx, r4d_lmqa::lmqa_xor16(mx));
@@ -1357,49 +1421,28 @@ __global__ __launch_bounds__((HEADS / 16) * 256) R4D_WAVES(I8_KV ? 8 : 6) void m
         const float corr = mn == -__builtin_inff() ? 1.0f : ex2(m - mn);
         float ps = 0.0f;
         if constexpr (I8_KV) {
-            if (ROPE != 0 && sl == 4) {
-                r4d_lmqa::v8h_t pf0, pf1;
+            r4d_lmqa::v8h_t pf0, pf1;
 #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const float pe = tot[e] == -__builtin_inff() ? 0.0f : ex2(tot[e] - mn);
-                    ps += pe;
-                    pf0[e] = (_Float16)(pe * s_ks[8 * hh + e]);
-                    pf1[e] = (_Float16)(pe * s_vs[8 * hh + e]);
-                }
-                l = l * corr + ps;
-                m = mn;
-                if (__builtin_amdgcn_ballot_w32(corr != 1.0f) != 0) {
-#pragma unroll
-                    for (int c = 0; c < kDQ / 16; ++c) o[c] *= corr;
-                }
-#pragma unroll
-                for (int c = 0; c < 2; ++c)
-                    o[c] = r4d_lmqa::lmqa_wmma_f16(
-                        __builtin_bit_cast(r4d_lmqa::v8h_t, *(const uint4*)(va + c * 16 * kVS)), pf0, o[c]);
-#pragma unroll
-                for (int c = 2; c < kDQ / 16; ++c)
-                    o[c] = r4d_lmqa::lmqa_wmma_f16(
-                        __builtin_bit_cast(r4d_lmqa::v8h_t, *(const uint4*)(va + c * 16 * kVS)), pf1, o[c]);
-            } else {
-                const float* sc_ptr = (sl < 4) ? s_ks : s_vs;
-                r4d_lmqa::v8h_t pf;
-#pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const float pe = tot[e] == -__builtin_inff() ? 0.0f : ex2(tot[e] - mn);
-                    ps += pe;
-                    pf[e] = (_Float16)(pe * sc_ptr[8 * hh + e]);
-                }
-                l = l * corr + ps;
-                m = mn;
-                if (__builtin_amdgcn_ballot_w32(corr != 1.0f) != 0) {
-#pragma unroll
-                    for (int c = 0; c < kDQ / 16; ++c) o[c] *= corr;
-                }
-#pragma unroll
-                for (int c = 0; c < kDQ / 16; ++c)
-                    o[c] = r4d_lmqa::lmqa_wmma_f16(
-                        __builtin_bit_cast(r4d_lmqa::v8h_t, *(const uint4*)(va + c * 16 * kVS)), pf, o[c]);
+            for (int e = 0; e < 8; ++e) {
+                const float pe = tot[e] == -__builtin_inff() ? 0.0f : ex2(tot[e] - mn);
+                ps += pe;
+                pf0[e] = (_Float16)(pe * sc0v[e]);
+                pf1[e] = (_Float16)(pe * sc1v[e]);
             }
+            l = l * corr + ps;
+            m = mn;
+            if (__builtin_amdgcn_ballot_w32(corr != 1.0f) != 0) {
+#pragma unroll
+                for (int c = 0; c < kDQ / 16; ++c) o[c] *= corr;
+            }
+#pragma unroll
+            for (int c = 0; c < 2; ++c)
+                o[c] = r4d_lmqa::lmqa_wmma_f16(
+                    unpack_u2_f16(*(const uint2*)(va + c * kVaStep)), pf0, o[c]);
+#pragma unroll
+            for (int c = 2; c < kDQ / 16; ++c)
+                o[c] = r4d_lmqa::lmqa_wmma_f16(
+                    unpack_u2_f16(*(const uint2*)(va + c * kVaStep)), pf1, o[c]);
         } else {
             r4d_lmqa::v8h_t pf;
 #pragma unroll
@@ -1417,7 +1460,7 @@ __global__ __launch_bounds__((HEADS / 16) * 256) R4D_WAVES(I8_KV ? 8 : 6) void m
 #pragma unroll
             for (int c = 0; c < kDQ / 16; ++c)
                 o[c] = r4d_lmqa::lmqa_wmma_f16(
-                    __builtin_bit_cast(r4d_lmqa::v8h_t, *(const uint4*)(va + c * 16 * kVS)), pf, o[c]);
+                    __builtin_bit_cast(r4d_lmqa::v8h_t, *(const uint4*)(va + c * kVaStep)), pf, o[c]);
         }
     }
 

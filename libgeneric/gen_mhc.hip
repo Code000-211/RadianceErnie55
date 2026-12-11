@@ -349,7 +349,7 @@ static bool gen_is_gfx12() {
 // split (f_hi + f_lo, ~16-bit mantissa precision) of `fn` in double-buffered LDS (13.5 KiB).
 // Each wave owns 16 rows of `h` and reads `h` once while all waves share `fn` from LDS, cutting
 // `fn` traffic by 16x vs R=8 and running near HBM bandwidth.
-template <class Out, int BM, class CH = GenUnchained, bool STAGE_H = true>
+template <class Out, int BM, class CH = GenUnchained, bool STAGE_H = true, bool SH1 = false>
 __global__ __launch_bounds__(BM * 2) void mhc_partial_wmma_kernel(
     const uint16_t* __restrict__ h, const float* __restrict__ fn, Out out,
     int chunk0, long hp, long fp, long rows) {
@@ -361,7 +361,7 @@ __global__ __launch_bounds__(BM * 2) void mhc_partial_wmma_kernel(
     constexpr int kStride = 72; /* 144 B = 9 x 16 B, bank-conflict-free */
     __shared__ uint16_t s_fhi[2][24][kStride];
     __shared__ uint16_t s_flo[2][24][kStride];
-    __shared__ uint16_t s_h[STAGE_H ? 2 : 1][STAGE_H ? BM : 1][STAGE_H ? kStride : 1];
+    __shared__ uint16_t s_h[STAGE_H ? (SH1 ? 1 : 2) : 1][STAGE_H ? BM : 1][STAGE_H ? kStride : 1];
 
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31, wave = tid >> 5;
@@ -445,10 +445,11 @@ __global__ __launch_bounds__(BM * 2) void mhc_partial_wmma_kernel(
     for (int step = 0; step < kSteps; ++step) {
         const int cur = step & 1;
         const int nxt = cur ^ 1;
+        const int hcur = SH1 ? 0 : cur;
         const int k0 = ((step + step_rot) & (kSteps - 1)) * kBK;
         if (step + 1 < kSteps) {
             const int k0_nxt = ((step + 1 + step_rot) & (kSteps - 1)) * kBK;
-            load_h(nxt, k0_nxt);
+            if constexpr (!SH1) load_h(nxt, k0_nxt);
             load_fn(nxt, k0_nxt);
         }
 
@@ -458,7 +459,7 @@ __global__ __launch_bounds__(BM * 2) void mhc_partial_wmma_kernel(
             const int koff = ks * 16 + 8 * hh;
             const gen_v8s_t bh = STAGE_H
                 ? __builtin_bit_cast(
-                      gen_v8s_t, *reinterpret_cast<const uint4*>(&s_h[cur][wave * 16 + n][koff]))
+                      gen_v8s_t, *reinterpret_cast<const uint4*>(&s_h[hcur][wave * 16 + n][koff]))
                 : (row_ok ? gen_load_h8(hr + k0 + koff, h_al16) : zero_v);
             if (row_ok) {
                 const uint4 hu = __builtin_bit_cast(uint4, bh);
@@ -488,7 +489,14 @@ __global__ __launch_bounds__(BM * 2) void mhc_partial_wmma_kernel(
             acc1 = gen_wmma_bf16_gfx12(a1_hi, bh, acc1);
             acc1 = gen_wmma_bf16_gfx12(a1_lo, bh, acc1);
         }
-        if (step + 1 < kSteps) gen_lds_barrier();
+        if (step + 1 < kSteps) {
+            if constexpr (STAGE_H && SH1) {
+                const int k0_nxt = ((step + 1 + step_rot) & (kSteps - 1)) * kBK;
+                gen_lds_barrier();
+                load_h(0, k0_nxt);
+            }
+            gen_lds_barrier();
+        }
     }
 
     ss += __shfl_xor(ss, 16, 32);
@@ -801,26 +809,36 @@ int emit_partials(RadStream stream, const RadTensor& h, const RadTensor& fn, Out
         const char* s = std::getenv("RADIANCE_MHC_WMMA_SH");
         return !(s && s[0] == '0');
     }();
+    static const bool stage_h1 = []() {
+        const char* s = std::getenv("RADIANCE_MHC_WMMA_SH1");
+        return !s || s[0] != '0';
+    }();
     if (use_wmma && rows >= wmma_min_rows && mix == 24 && hc * n % kChunkCols == 0) {
         const bool use_bm128 = wmma_bm_pin == 128 || (wmma_bm_pin == 0 && rows >= 256);
-        auto launch_wmma = [&](auto bm_tag, auto sh_tag) {
+        auto launch_wmma = [&](auto bm_tag, auto sh_tag, auto sh1_tag) {
             constexpr int BM = decltype(bm_tag)::value;
             constexpr bool SH = decltype(sh_tag)::value;
+            constexpr bool SH1 = decltype(sh1_tag)::value;
             const dim3 grid((unsigned)((rows + BM - 1) / BM), (unsigned)count);
             return chain
-                       ? GEN_EMIT(stream, (mhc_partial_wmma_kernel<Out, BM, r4dchain, SH>), grid,
-                                  dim3(BM * 2), 0, (const uint16_t*)h.data, (const float*)fn.data,
-                                  out, chunk0, (long)h.stride[0], (long)fn.stride[0], rows)
-                       : GEN_EMIT(stream, (mhc_partial_wmma_kernel<Out, BM, GenUnchained, SH>),
+                       ? GEN_EMIT(stream, (mhc_partial_wmma_kernel<Out, BM, r4dchain, SH, SH1>),
+                                  grid, dim3(BM * 2), 0, (const uint16_t*)h.data,
+                                  (const float*)fn.data, out, chunk0, (long)h.stride[0],
+                                  (long)fn.stride[0], rows)
+                       : GEN_EMIT(stream, (mhc_partial_wmma_kernel<Out, BM, GenUnchained, SH, SH1>),
                                   grid, dim3(BM * 2), 0, (const uint16_t*)h.data,
                                   (const float*)fn.data, out, chunk0, (long)h.stride[0],
                                   (long)fn.stride[0], rows);
         };
-        if (use_bm128)
-            return stage_h ? launch_wmma(std::integral_constant<int, 128>{}, std::true_type{})
-                           : launch_wmma(std::integral_constant<int, 128>{}, std::false_type{});
-        return stage_h ? launch_wmma(std::integral_constant<int, 64>{}, std::true_type{})
-                       : launch_wmma(std::integral_constant<int, 64>{}, std::false_type{});
+        if (use_bm128) {
+            if (!stage_h)
+                return launch_wmma(std::integral_constant<int, 128>{}, std::false_type{}, std::false_type{});
+            return stage_h1
+                ? launch_wmma(std::integral_constant<int, 128>{}, std::true_type{}, std::true_type{})
+                : launch_wmma(std::integral_constant<int, 128>{}, std::true_type{}, std::false_type{});
+        }
+        return stage_h ? launch_wmma(std::integral_constant<int, 64>{}, std::true_type{}, std::false_type{})
+                       : launch_wmma(std::integral_constant<int, 64>{}, std::false_type{}, std::false_type{});
     }
     const bool vec_aligned = ((uintptr_t)fn.data & 15) == 0 && fn.stride[0] % 4 == 0 &&
                              ((uintptr_t)h.data & 7) == 0 && h.stride[0] % 4 == 0 &&
@@ -1249,6 +1267,167 @@ __global__ __launch_bounds__(256) void mhc_pre_glm_nq_kernel(
     if (CH::on) gen_chain_done();
 }
 
+// 128-thread (4-wave) variant: 2x concurrent Sinkhorn waves per CU (8 blocks/CU * 8 KiB LDS =
+// 64 KiB, 32 waves/CU = 100% occupancy, only 3 idle waves during Sinkhorn instead of 7) while
+// accumulating the exact same 8 partial sums into lds[0..7] -> 0-ULP bit-identical to 256-thread.
+template <uint32_t SUB, bool WF32, class In, class CH = GenUnchained>
+__global__ __launch_bounds__(128) void mhc_pre_glm_nq128_kernel(
+    const uint16_t* __restrict__ h, const float* __restrict__ scale,
+    const float* __restrict__ base, const void* __restrict__ gain, float* __restrict__ post,
+    float* __restrict__ comb, uint16_t* __restrict__ y, uint8_t* __restrict__ q,
+    float* __restrict__ qs, int iterations, float eps, float heps, int eps_outside,
+    float norm_eps, float wadd, long hp, long pp, long cp, long yp, long qp, long qsp, In in) {
+    if (CH::on) gen_chain_wait();
+    __shared__ float spre[4], lds[8];
+    __shared__ uint4 sx_u4[512];
+    uint16_t* const sx = reinterpret_cast<uint16_t*>(sx_u4);
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31, wave = tid >> 5;
+    const long row = blockIdx.x;
+    if (tid < 32) {
+        const float pre =
+            glm_warp_mix(tid, row, scale, base, post, comb, iterations, eps, heps, eps_outside,
+                         pp, cp, in);
+        if (tid < 4) spre[tid] = pre;
+    }
+    gen_lds_barrier();
+    const float pre[4] = { spre[0], spre[1], spre[2], spre[3] };
+    const uint16_t* __restrict__ hr = h + row * hp;
+    float ss0 = 0.0f, ss1 = 0.0f;
+    if (((uintptr_t)hr & 15) == 0) {
+        auto do_half = [&](int t_virt, float& ss) __attribute__((always_inline)) {
+            for (int i = t_virt * 8; i < 4096; i += 256 * 8) {
+                float v[8] = {};
+                for (int j = 0; j < 4; ++j) {
+                    const uint4 qv = *reinterpret_cast<const uint4*>(hr + (long)j * 4096 + i);
+                    const uint32_t wv[4] = { qv.x, qv.y, qv.z, qv.w };
+#pragma unroll
+                    for (int e = 0; e < 8; ++e)
+                        v[e] += pre[j] * bf16_to_f32((uint16_t)(wv[e >> 1] >> (16 * (e & 1))));
+                }
+                uint32_t o[4];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const uint16_t h0 = f32_to_bf16(v[2 * e]);
+                    const uint16_t h1 = f32_to_bf16(v[2 * e + 1]);
+                    const float b0 = bf16_to_f32(h0), b1 = bf16_to_f32(h1);
+                    ss += b0 * b0 + b1 * b1;
+                    o[e] = (uint32_t)h0 | ((uint32_t)h1 << 16);
+                }
+                *reinterpret_cast<uint4*>(sx + i) = uint4{ o[0], o[1], o[2], o[3] };
+            }
+        };
+        do_half(tid, ss0);
+        do_half(tid + 128, ss1);
+    } else {
+        for (int i = tid; i < 4096; i += 256) {
+            float v = 0;
+            for (int j = 0; j < 4; ++j) v += pre[j] * bf16_to_f32(hr[(long)j * 4096 + i]);
+            const uint16_t hv = f32_to_bf16(v);
+            const float bv = bf16_to_f32(hv);
+            ss0 += bv * bv;
+            sx[i] = hv;
+        }
+        for (int i = tid + 128; i < 4096; i += 256) {
+            float v = 0;
+            for (int j = 0; j < 4; ++j) v += pre[j] * bf16_to_f32(hr[(long)j * 4096 + i]);
+            const uint16_t hv = f32_to_bf16(v);
+            const float bv = bf16_to_f32(hv);
+            ss1 += bv * bv;
+            sx[i] = hv;
+        }
+    }
+    const float wsum0 = gen_wave_sum32(ss0);
+    const float wsum1 = gen_wave_sum32(ss1);
+    if (!lane) {
+        lds[wave] = wsum0;
+        lds[wave + 4] = wsum1;
+    }
+    gen_lds_barrier();
+    float tot = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) tot += lds[w];
+    const float rs = rsqrtf(tot / 4096.0f + norm_eps);
+
+    uint16_t* __restrict__ yr = y ? y + row * yp : nullptr;
+    uint8_t* __restrict__ qr = q + row * qp;
+    float* __restrict__ sr = qs + row * qsp;
+    const bool gain_al = WF32 ? (((uintptr_t)gain & 15u) == 0u) : (((uintptr_t)gain & 7u) == 0u);
+    const bool yr_al = yr && (((uintptr_t)yr & 7u) == 0u);
+    const uint32_t nkb = SUB == 2 ? 16u : 32u;
+    for (uint32_t kb = (uint32_t)wave; kb < nkb; kb += 4u) {
+        float v[SUB][4];
+        uint32_t c0[SUB];
+#pragma unroll
+        for (uint32_t b = 0; b < SUB; ++b) {
+            c0[b] = (kb * SUB + b) * 128u + (uint32_t)lane * 4u;
+            const uint2 sx_v = *reinterpret_cast<const uint2*>(sx + c0[b]);
+            const float sx_f[4] = {
+                bf16_to_f32((uint16_t)sx_v.x), bf16_to_f32((uint16_t)(sx_v.x >> 16)),
+                bf16_to_f32((uint16_t)sx_v.y), bf16_to_f32((uint16_t)(sx_v.y >> 16)),
+            };
+            float gf[4];
+            if (gain_al) {
+                if constexpr (WF32) {
+                    const float4 gv = *reinterpret_cast<const float4*>((const float*)gain + c0[b]);
+                    gf[0] = gv.x; gf[1] = gv.y; gf[2] = gv.z; gf[3] = gv.w;
+                } else {
+                    const uint2 gv = *reinterpret_cast<const uint2*>((const uint16_t*)gain + c0[b]);
+                    gf[0] = bf16_to_f32((uint16_t)gv.x);
+                    gf[1] = bf16_to_f32((uint16_t)(gv.x >> 16));
+                    gf[2] = bf16_to_f32((uint16_t)gv.y);
+                    gf[3] = bf16_to_f32((uint16_t)(gv.y >> 16));
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    gf[j] = WF32 ? ((const float*)gain)[c0[b] + j]
+                                 : bf16_to_f32(((const uint16_t*)gain)[c0[b] + j]);
+            }
+            uint16_t hv[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                hv[j] = f32_to_bf16(sx_f[j] * rs * (gf[j] + wadd));
+                v[b][j] = bf16_to_f32(hv[j]);
+            }
+            if (yr) {
+                if (yr_al) {
+                    *reinterpret_cast<uint2*>(yr + c0[b]) = uint2{
+                        (uint32_t)hv[0] | ((uint32_t)hv[1] << 16),
+                        (uint32_t)hv[2] | ((uint32_t)hv[3] << 16)
+                    };
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) yr[c0[b] + j] = hv[j];
+                }
+            }
+            gen_fwht_wave<128>(v[b], lane);
+        }
+        float m = 0.0f;
+#pragma unroll
+        for (uint32_t b = 0; b < SUB; ++b)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) m = fmaxf(m, fabsf(v[b][j]));
+        m = gen_wave_max32(m);
+        const float sc = m > 0.0f ? m * (1.0f / gen_q8_top<true>()) : 1.0f;
+        if (lane == 0) sr[kb] = sc;
+        const float inv = 1.0f / sc;
+#pragma unroll
+        for (uint32_t b = 0; b < SUB; ++b)
+            *(uint32_t*)(qr + c0[b]) = gen_q8_pack4<true>(v[b][0], v[b][1], v[b][2], v[b][3], inv);
+    }
+    if (CH::on) gen_chain_done();
+}
+
+static bool mhc_nq_use_128(long rows) {
+    static const int mode = []() {
+        const char* s = std::getenv("RADIANCE_MHC_NQ_128");
+        if (!s || !*s) return 1;
+        return std::atoi(s);
+    }();
+    return mode != 0 && rows >= 64;
+}
+
 int pre_nq_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 10) return RAD_E_INVAL;
     int n, hc;
@@ -1287,13 +1466,22 @@ int pre_nq_body(const RadArgs* a, RadStream stream) {
     const bool wf32 = g.dtype == RAD_F32;
     uint16_t* const yp = y ? (uint16_t*)y->data : nullptr;
     const long ystride = y ? (long)y->stride[0] : 0;
+    const bool use128 = mhc_nq_use_128(rows);
 #define MHC_FNQ(SUB_, WF_, CH_)                                                                    \
-    GEN_EMIT(stream, (mhc_pre_glm_nq_kernel<SUB_, WF_, InX, CH_>), dim3((unsigned)rows),           \
-             dim3(256), 0, (const uint16_t*)h.data, (const float*)s.data, (const float*)b.data,    \
-             (const void*)g.data, (float*)p.data, (float*)c.data, yp, (uint8_t*)q.data,            \
-             (float*)qs.data, (int)iters, eps, heps, eps_outside, norm_eps, wadd,                  \
-             (long)h.stride[0], (long)p.stride[0], (long)c.stride[0], ystride, (long)q.stride[0],  \
-             (long)qs.stride[0], in)
+    (use128 ? GEN_EMIT(stream, (mhc_pre_glm_nq128_kernel<SUB_, WF_, InX, CH_>),                    \
+                       dim3((unsigned)rows), dim3(128), 0, (const uint16_t*)h.data,                \
+                       (const float*)s.data, (const float*)b.data, (const void*)g.data,            \
+                       (float*)p.data, (float*)c.data, yp, (uint8_t*)q.data, (float*)qs.data,      \
+                       (int)iters, eps, heps, eps_outside, norm_eps, wadd, (long)h.stride[0],      \
+                       (long)p.stride[0], (long)c.stride[0], ystride, (long)q.stride[0],           \
+                       (long)qs.stride[0], in)                                                     \
+            : GEN_EMIT(stream, (mhc_pre_glm_nq_kernel<SUB_, WF_, InX, CH_>),                       \
+                       dim3((unsigned)rows), dim3(256), 0, (const uint16_t*)h.data,                \
+                       (const float*)s.data, (const float*)b.data, (const void*)g.data,            \
+                       (float*)p.data, (float*)c.data, yp, (uint8_t*)q.data, (float*)qs.data,      \
+                       (int)iters, eps, heps, eps_outside, norm_eps, wadd, (long)h.stride[0],      \
+                       (long)p.stride[0], (long)c.stride[0], ystride, (long)q.stride[0],           \
+                       (long)qs.stride[0], in))
     if (wide) {
         if (wf32) return chain ? MHC_FNQ(2u, true, r4dchain) : MHC_FNQ(2u, true, GenUnchained);
         return chain ? MHC_FNQ(2u, false, r4dchain) : MHC_FNQ(2u, false, GenUnchained);

@@ -1267,17 +1267,17 @@ static const RadConstraint cGdnConvRecurrentUpdateTree[] = {
  * spellings of each type are listed because the arch blocks declare `bf16`/`fp32` and
  * core/sample/sampler.cpp `f32` (r4d_ar_dtype_code accepts either). */
 static const RadConstraint cArGather2[] = {
-    C_EQ("world_size", 2), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
+    C_EQ("world_size", 2), C_IN("dtype", "bf16 fp16 f16 fp32 f32 i8 u8 fp8_e4m3"),
     C_P2P,
 };
 /* The same gather at a width whose handshake is the wide family's tree, not one peer flag; the
  * dtype set is cArGather2's. */
 static const RadConstraint cArGather4[] = {
-    C_EQ("world_size", 4), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
+    C_EQ("world_size", 4), C_IN("dtype", "bf16 fp16 f16 fp32 f32 i8 u8 fp8_e4m3"),
     C_P2P,
 };
 static const RadConstraint cArGather8[] = {
-    C_EQ("world_size", 8), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
+    C_EQ("world_size", 8), C_IN("dtype", "bf16 fp16 f16 fp32 f32 i8 u8 fp8_e4m3"),
     C_P2P,
 };
 
@@ -1299,7 +1299,7 @@ static const RadConstraint cArExact[] = {
     C_P2P,
 };
 static const RadConstraint cArGather3[] = {
-    C_EQ("world_size", 3), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
+    C_EQ("world_size", 3), C_IN("dtype", "bf16 fp16 f16 fp32 f32 i8 u8 fp8_e4m3"),
     C_P2P,
 };
 static const RadConstraint cArExact3[] = {
@@ -2093,7 +2093,7 @@ static const RadConstraint cArMhcPost3Exact[] = {
     C_EQ("wire", 0),
 };
 static const RadConstraint cArMhcPost4Exact[] = {
-    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("M", 1),  C_LE("M", 64), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
     C_EQ("wire", 0),
 };

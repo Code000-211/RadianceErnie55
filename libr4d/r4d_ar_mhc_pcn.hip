@@ -1119,7 +1119,7 @@ static int ar_mhc_post_wide_impl(const long* ps, const long* pf, long my_scratch
     if (!my_scratch || !my_flags || !seq_ctrs) return -1;
     if (gate && !gate_ctr) return -1;
     if (rank < 0 || rank >= WS) return -1;
-    if (M <= 0 || M > 32 || n <= 0 || n > 16384 || (n % 16) != 0 || hc < 2 || hc > 8) return -2;
+    if (M <= 0 || M > (WS == 4 ? 64 : 32) || n <= 0 || n > 16384 || (n % 16) != 0 || hc < 2 || hc > 8) return -2;
     if ((long)M * n / 8 > slot_stride16) return -7;
 
     R4DArWidePeers<int4, NPEERS> peers{};
@@ -1151,10 +1151,20 @@ static int ar_mhc_post_wide_impl(const long* ps, const long* pf, long my_scratch
     const bool chain_ok = chain != 0 && r4d_chain_rows_ok(M);
     const long words16 = ((long)M * n) >> 3;
     const long sh_max = words16 / WS + (words16 % WS ? 1L : 0L);
-    if (tail_nbt > 0 && tail_ctr && M >= 5 && M <= 32 && tail_nbt < R4D_AR_WIDE_MAX_BLOCKS &&
-        2L * sh_max <= slot_stride16) {
-        const int ep = (tail_nbt + M <= R4D_AR_WIDE_MAX_BLOCKS) ? M
-                                                                 : (R4D_AR_WIDE_MAX_BLOCKS - tail_nbt);
+    /* For 4-rank M <= 16 at n=4096 (<= 128 KiB), one-shot fused ar_mhc_post_4rank_wide avoids
+     * the second P2P handshake and atomic tail barrier of the two-shot tail kernel. */
+    const int tail_min_m = []() {
+        const char* s = std::getenv("RADIANCE_AR_MHC_TAIL_MIN_M");
+        if (!s || !*s) return (WS == 4) ? 17 : 5;
+        const int v = std::atoi(s);
+        return v >= 1 ? v : 5;
+    }();
+    if (tail_nbt > 0 && tail_ctr && M >= tail_min_m && M <= (WS == 4 ? 64 : 32) &&
+        tail_nbt < R4D_AR_WIDE_MAX_BLOCKS && 2L * sh_max <= slot_stride16) {
+        const int ep_lim = R4D_AR_WIDE_MAX_BLOCKS - tail_nbt;
+        const int wgp_lim = tail_nbt < 32 ? (32 - tail_nbt) : 1;
+        const int ep_cap = ep_lim < wgp_lim ? ep_lim : wgp_lim;
+        const int ep = M < ep_cap ? M : ep_cap;
         if (ep < 1) return -2;
         try {
             r4d_ar_check_extent(my_flags, (long)tail_nbt * WS * (long)sizeof(unsigned int),

@@ -352,7 +352,7 @@ void r4d_ar_oneshot_4rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
                                 long inp, long out, long n_elem, long dtype, long rank,
                                 long stream, long nblocks, long nthreads, long drain, long acq,
-                                long pub, long gate, long gate_ctr);
+                                long pub, long gate, long gate_ctr, long chain = 0);
 // The two wide releases' extra pair at four ranks: `gate` is the engine's link word (0 when this
 // launch holds nothing -- the host mailbox, a recorded pass, or a width the row does not release),
 // `gate_ctr` the block counter beside the sequence counters (r4d_ar_seq.h). The 3- and 8-rank
@@ -448,6 +448,8 @@ void r4d_ar_twoshot_4rank_exact_w(long peer_scratch0, long peer_scratch1, long p
 // same bytes out; r4d_ar_twoshot_Nrank_exact.hip). r4d_ar_twoshot_coded_ok says whether a message
 // and slot fit the coded form: bf16, shards of whole 256-value waves, two coded regions a slot.
 int r4d_ar_twoshot_coded_ok(long n_elem, long dtype, long world, long slot_stride16);
+int r4d_ar_twoshot_coded_ok_w(long n_elem, long dtype, long world, long slot_stride16,
+                              const int* shard_weights);
 void r4d_ar_twoshot_4rank_exact_coded(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                       long peer_flags0, long peer_flags1, long peer_flags2,
                                       long my_scratch, long my_flags, long seq_ctrs,
@@ -455,6 +457,13 @@ void r4d_ar_twoshot_4rank_exact_coded(long peer_scratch0, long peer_scratch1, lo
                                       long rank, long stream, long nblocks, long nthreads,
                                       long drain, long acq, long pub, long gate, long gate_ctr,
                                       long chain);
+void r4d_ar_twoshot_4rank_exact_coded_w(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                        long peer_flags0, long peer_flags1, long peer_flags2,
+                                        long my_scratch, long my_flags, long seq_ctrs,
+                                        long slot_stride16, long inp, long out, long n_elem,
+                                        long rank, long stream, long nblocks, long nthreads,
+                                        long drain, long acq, long pub, long gate, long gate_ctr,
+                                        long chain, const int* shard_weights, long pieces);
 void r4d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                 long peer_scratch3, long peer_scratch4, long peer_scratch5,
                                 long peer_scratch6, long peer_flags0, long peer_flags1,
@@ -490,6 +499,13 @@ void r4d_ar_twoshot_4rank_ti8(long peer_scratch0, long peer_scratch1, long peer_
                               long dtype, long rank, long stream, long nblocks,
                               long nthreads, long drain, long acq, long pub, long gate,
                               long gate_ctr);
+void r4d_ar_twoshot_4rank_ti8_w(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                long peer_flags0, long peer_flags1, long peer_flags2,
+                                long my_scratch, long my_flags, long seq_ctrs,
+                                long slot_stride_bytes, long inp, long out, long n_elem,
+                                long dtype, long rank, long stream, long nblocks,
+                                long nthreads, long drain, long acq, long pub, long gate,
+                                long gate_ctr, const int* shard_weights, long pieces = 1L);
 void r4d_ar_ti8_dims(int* group, int* group_bytes);  // tiered-int8 wire only
 
 // ---- GEMM ----------------------------------------------------------------------------------

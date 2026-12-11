@@ -289,34 +289,45 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
                     for (uint32_t j = 0; j < kPTA; ++j) corr[i][j] = 0.0f;
             }
         }
+        if constexpr (!RB && !ROWF) {
+            float asv[kPTA];
 #pragma unroll
-        for (uint32_t j = 0; j < kPTA; ++j) {
-            const float as = s_as[kb % 2u][arow + j * 16u + frag_c(lane)];
-            if constexpr (RB == 32) corr[0][j] = __builtin_fmaf(ws, as, corr[0][j]);
+            for (uint32_t j = 0; j < kPTA; ++j)
+                asv[j] = s_as[kb % 2u][arow + j * 16u + frag_c(lane)];
 #pragma unroll
             for (uint32_t i = 0; i < kPTW; ++i) {
-                if constexpr (RB != 0) {
-                    const float sb = (RB == 8 ? wb[i] : ws) * as;
-                    if constexpr (RB == 8) corr[i][j] += sb;
+                float ws8[8];
+                const uint32_t d[4] = { w8[i].x, w8[i].y, w8[i].z, w8[i].w };
+#pragma unroll
+                for (uint32_t t = 0; t < 8; ++t)
+                    ws8[t] = bscale((uint16_t)(d[t / 2] >> (16 * (t % 2))));
+#pragma unroll
+                for (uint32_t j = 0; j < kPTA; ++j) {
+                    const float as = asv[j];
 #pragma unroll
                     for (uint32_t t = 0; t < 8; ++t)
-                        out[i][j][t] = __builtin_fmaf(raw[i][j][t], sb, out[i][j][t]);
-                    continue;
+                        out[i][j][t] = __builtin_fmaf(acc_i32(raw[i][j][t]), as * ws8[t], out[i][j][t]);
                 }
-                if constexpr (ROWF) {
+            }
+        } else {
+#pragma unroll
+            for (uint32_t j = 0; j < kPTA; ++j) {
+                const float as = s_as[kb % 2u][arow + j * 16u + frag_c(lane)];
+                if constexpr (RB == 32) corr[0][j] = __builtin_fmaf(ws, as, corr[0][j]);
+#pragma unroll
+                for (uint32_t i = 0; i < kPTW; ++i) {
+                    if constexpr (RB != 0) {
+                        const float sb = (RB == 8 ? wb[i] : ws) * as;
+                        if constexpr (RB == 8) corr[i][j] += sb;
+#pragma unroll
+                        for (uint32_t t = 0; t < 8; ++t)
+                            out[i][j][t] = __builtin_fmaf(raw[i][j][t], sb, out[i][j][t]);
+                        continue;
+                    }
                     const float sb = ws * as;
 #pragma unroll
                     for (uint32_t t = 0; t < 8; ++t)
                         out[i][j][t] = __builtin_fmaf(acc_i32(raw[i][j][t]), sb, out[i][j][t]);
-                } else {
-                    float s[8];
-                    const uint32_t d[4] = { w8[i].x, w8[i].y, w8[i].z, w8[i].w };
-#pragma unroll
-                    for (uint32_t t = 0; t < 8; ++t)
-                        s[t] = as * bscale((uint16_t)(d[t / 2] >> (16 * (t % 2))));
-#pragma unroll
-                    for (uint32_t t = 0; t < 8; ++t)
-                        out[i][j][t] = __builtin_fmaf(acc_i32(raw[i][j][t]), s[t], out[i][j][t]);
                 }
             }
         }

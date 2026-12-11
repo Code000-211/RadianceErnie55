@@ -2774,7 +2774,7 @@ static inline long long r4d_blockmap_bytes(long long cap) {
 template <class CH>
 __global__ __launch_bounds__(256) void moe_blockmap_kernel(
     const int32_t* __restrict__ off, uint32_t n_expert, uint32_t T, uint32_t FM, uint32_t cap,
-    uint32_t* __restrict__ map) {
+    uint32_t* __restrict__ map, uint32_t skip_tail) {
     constexpr uint32_t NT = 256, NW = NT / kWave, kTiles = (kMaxExpert + NT) / NT;
     if (CH::on) r4d_chain_wait();
     __shared__ uint32_t s_cnt[kMaxExpert + 1];
@@ -2799,7 +2799,7 @@ __global__ __launch_bounds__(256) void moe_blockmap_kernel(
         if (e < n_expert) s_cnt[e] = ((uint32_t)(hi[i] - lo[i]) + FM - 1) / FM;
     }
     /* The tail of dropped slots, carried as one more "expert" so the scan places it too. */
-    if (tid == 0) s_cnt[n_expert] = T > live ? (T - live + FM - 1) / FM : 0u;
+    if (tid == 0) s_cnt[n_expert] = (!skip_tail && T > live) ? (T - live + FM - 1) / FM : 0u;
     __syncthreads();
 
     /* Exclusive scan over the n_expert + 1 counts, NT at a time. Each tile has its own exchange
@@ -2836,7 +2836,7 @@ __global__ __launch_bounds__(256) void moe_blockmap_kernel(
             map[1 + 2 * o + 1] = (uint32_t)lo[i] + r;
         }
     }
-    if (tid == 0) {
+    if (tid == 0 && !skip_tail) {
         uint32_t o = s_cnt[n_expert];
         for (uint32_t r = live; r < T; r += FM, ++o) {
             if (o >= cap) break;
@@ -3160,9 +3160,10 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
         const long long dfm = dmt * 16;
         const long long dcap = dmt == 2 ? cap : r4d_blockmap_cap(T, n_expert, dfm);
         if (map) {
+            const uint32_t skip_tail = r4d_geti_or(a, "skip_tail", 0) != 0 ? 1u : 0u;
             emit_rc = R4D_EMIT(stream, moe_blockmap_kernel<R4dUnchained>, dim3(1), dim3(256), 0,
                                (const int32_t*)off->data, (uint32_t)n_expert, (uint32_t)T,
-                               (uint32_t)dfm, (uint32_t)dcap, map);
+                               (uint32_t)dfm, (uint32_t)dcap, map, skip_tail);
             if (emit_rc != RAD_OK) return emit_rc;
             /* Every aligned instantiation uses UW and issues its first pass at the map read (see
              * the early-weight note at the kernel). */
@@ -3254,9 +3255,12 @@ long long r4d_moe_blockmap_cap(long long T, long long n_expert, long long fm) {
 }
 long long r4d_moe_blockmap_bytes(long long cap) { return r4d_blockmap_bytes(cap); }
 int r4d_moe_blockmap_emit(RadStream s, const int32_t* off, uint32_t n_expert, uint32_t T,
-                          uint32_t fm, uint32_t cap, uint32_t* map) {
-    return R4D_EMIT(s, moe_blockmap_kernel<R4dUnchained>, dim3(1), dim3(256), 0, off, n_expert, T, fm,
-                    cap, map);
+                          uint32_t fm, uint32_t cap, uint32_t* map, bool skip_tail, bool chain) {
+    return chain
+        ? R4D_EMIT(s, moe_blockmap_kernel<r4dchain>, dim3(1), dim3(256), 0, off, n_expert, T, fm,
+                   cap, map, skip_tail ? 1u : 0u)
+        : R4D_EMIT(s, moe_blockmap_kernel<R4dUnchained>, dim3(1), dim3(256), 0, off, n_expert, T, fm,
+                   cap, map, skip_tail ? 1u : 0u);
 }
 bool r4d_moe_in_decode_band(long long T, long long n_expert) {
     return r4d_moe_decode_band(T, n_expert);
@@ -3398,7 +3402,7 @@ extern "C" int r4d_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
 #define R4D_MOEBM(CH_)                                                                           \
             R4D_EMIT(stream, moe_blockmap_kernel<CH_>, dim3(1), dim3(256), 0,                    \
                      (const int32_t*)off->data, (uint32_t)n_expert, (uint32_t)T,                 \
-                     (uint32_t)kPrefillRows, (uint32_t)cap, map)
+                     (uint32_t)kPrefillRows, (uint32_t)cap, map, 0u)
             if (chain) emit_rc = R4D_MOEBM(r4dchain);
             else       emit_rc = R4D_MOEBM(R4dUnchained);
 #undef R4D_MOEBM

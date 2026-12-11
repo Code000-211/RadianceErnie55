@@ -400,9 +400,9 @@ __global__ __launch_bounds__(256) void radmath_vha_finish_had_quant_i8g_impl(
  * angles, wave-level RMSNorm (zero reduction barriers), 2 x uint4 coalesced loads/stores. */
 template <int HEADS_PER_CTA = 8, class CH = R4dUnchained>
 __global__ __launch_bounds__(256) void radmath_hca_q_norm_rope_kernel(
-    const uint16_t* __restrict__ q_raw,
+    const uint16_t* q_raw,
     const int32_t* __restrict__ pos,
-    uint16_t* __restrict__ q_out,
+    uint16_t* q_out,
     uint32_t M,
     uint32_t n_heads,
     uint32_t q_raw_rs,
@@ -437,8 +437,8 @@ __global__ __launch_bounds__(256) void radmath_hca_q_norm_rope_kernel(
 
         if (h < n_heads) {
             const uint32_t c0 = lane * 16u;
-            const uint16_t* __restrict__ xr = q_raw + (size_t)m * q_raw_rs + (size_t)h * 512u + c0;
-            uint16_t* __restrict__ yr       = q_out + (size_t)m * q_out_rs + (size_t)h * 512u + c0;
+            const uint16_t* xr = q_raw + (size_t)m * q_raw_rs + (size_t)h * 512u + c0;
+            uint16_t* yr       = q_out + (size_t)m * q_out_rs + (size_t)h * 512u + c0;
 
             float x[16];
             load16_bf16_f32(xr, x);
@@ -759,8 +759,9 @@ __global__ __launch_bounds__(128) void radmath_vha_finish_opt_gate_had_quant_i8g
     constexpr int kVPitch = 24;
     constexpr int kOutPitch = 264;
     constexpr int kLimbs = PartBF16 ? 1 : 3;
+    constexpr int kPtCols = PartBF16 ? 256 : 64;
 
-    __shared__ __align__(16) uint16_t s_pt[kLimbs][64 * kVPitch];
+    __shared__ __align__(16) uint16_t s_pt[kLimbs][kPtCols * kVPitch];
     __shared__ __align__(16) uint16_t s_out[H * kOutPitch];
 
     const int tid  = (int)threadIdx.x;
@@ -775,7 +776,7 @@ __global__ __launch_bounds__(128) void radmath_vha_finish_opt_gate_had_quant_i8g
         const int h = idx >> 4, k = idx & 15;
         s_pt[0][h * kVPitch + k] = v[(long)h * v_rs + (long)k * v_ds];
     }
-    __syncthreads();
+    lds_barrier();
 
     v8s_t vf[kHG];
 #pragma unroll
@@ -787,9 +788,11 @@ __global__ __launch_bounds__(128) void radmath_vha_finish_opt_gate_had_quant_i8g
     const int q4 = tid & 15;
     const int kp = tid >> 4;
     for (int m = m0; m < m_end; ++m) {
-        for (int c64 = 0; c64 < 256; c64 += 64) {
-            __syncthreads();
-            if constexpr (PartBF16) {
+        if constexpr (PartBF16) {
+            /* Stage all 256 columns of bf16 `part` once per row (2 x uint2 -> 256*24*2 = 12 KiB
+             * LDS, <32 KiB total for both TP4 and TP2), dropping 9 __syncthreads() to 2 lds_barrier(). */
+            if (m > m0) lds_barrier();
+            for (int c64 = 0; c64 < 256; c64 += 64) {
                 const uint16_t* pa_ptr =
                     (const uint16_t*)part + (long)m * p_rs + (long)(2 * kp) * p_hs + c256 + c64 + 4 * q4;
                 const uint2 ha = *(const uint2*)pa_ptr;
@@ -802,10 +805,15 @@ __global__ __launch_bounds__(128) void radmath_vha_finish_opt_gate_had_quant_i8g
                 };
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-                    const int row_off = (4 * q4 + e) * (kVPitch / 2) + kp;
+                    const int row_off = (c64 + 4 * q4 + e) * (kVPitch / 2) + kp;
                     ((unsigned*)s_pt[0])[row_off] = a4[e] | (b4[e] << 16);
                 }
-            } else {
+            }
+            lds_barrier();
+        }
+        for (int c64 = 0; c64 < 256; c64 += 64) {
+            if constexpr (!PartBF16) {
+                lds_barrier();
                 const float* pa_ptr =
                     (const float*)part + (long)m * p_rs + (long)(2 * kp) * p_hs + c256 + c64 + 4 * q4;
                 const float4 fa = *(const float4*)pa_ptr;
@@ -821,10 +829,10 @@ __global__ __launch_bounds__(128) void radmath_vha_finish_opt_gate_had_quant_i8g
                     ((unsigned*)s_pt[1])[row_off] = u1;
                     ((unsigned*)s_pt[2])[row_off] = u2;
                 }
+                lds_barrier();
             }
-            __syncthreads();
 
-            const int r_pt = wave * 16 + n;
+            const int r_pt = (PartBF16 ? c64 : 0) + wave * 16 + n;
             const v8s_t pf0 = __builtin_bit_cast(v8s_t, *(const uint4*)(s_pt[0] + r_pt * kVPitch + 8 * hh));
             v8s_t pf1, pf2;
             if constexpr (!PartBF16) {
@@ -873,7 +881,7 @@ __global__ __launch_bounds__(128) void radmath_vha_finish_opt_gate_had_quant_i8g
                     (unsigned)hb[6] | ((unsigned)hb[7] << 16));
             }
         }
-        __syncthreads();
+        lds_barrier();
 
         for (int h = wave; h < H; h += 4) {
             const uint16_t* row_out = s_out + h * kOutPitch;

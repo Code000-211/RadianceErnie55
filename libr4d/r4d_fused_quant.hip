@@ -287,10 +287,15 @@ __device__ __forceinline__ float r4d_fast_tanh_f32(float x) {
 
 #define R4D_GQ_PARAMS const uint16_t* __restrict__ gu, uint16_t* __restrict__ y,                 \
     uint8_t* __restrict__ q, float* __restrict__ s, uint32_t n, uint32_t nkb, uint32_t gu_ld,     \
-    uint32_t y_ld, uint32_t q_ld, uint32_t s_ld, float gcap, float ucap
+    uint32_t y_ld, uint32_t q_ld, uint32_t s_ld, float gcap, float ucap,                          \
+    const int32_t* __restrict__ live
 template <int ACT, bool ROT = false, bool I8 = false, uint32_t SUB = 1>
 __device__ __forceinline__ void gated_quant_fp8_body(R4D_GQ_PARAMS) {
     const uint32_t row = blockIdx.x;
+    if (live) {
+        const int32_t nlive = live[0];
+        if (nlive <= 0 || row >= (uint32_t)nlive) return;
+    }
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
     const uint16_t* __restrict__ gr = gu + (size_t)row * gu_ld;
     uint16_t* __restrict__ yr = y ? y + (size_t)row * y_ld : nullptr;
@@ -366,13 +371,13 @@ __device__ __forceinline__ void gated_quant_fp8_body(R4D_GQ_PARAMS) {
 template <int ACT, bool ROT = false, bool I8 = false, uint32_t SUB = 1>
 __global__ __launch_bounds__(1024) void gated_quant_fp8_kernel(R4D_GQ_PARAMS) {
     gated_quant_fp8_body<ACT, ROT, I8, SUB>(gu, y, q, s, n, nkb, gu_ld, y_ld, q_ld, s_ld, gcap,
-                                            ucap);
+                                            ucap, live);
 }
 template <int ACT, bool ROT = false, bool I8 = false, uint32_t SUB = 1>
 __global__ __launch_bounds__(1024) void r4dchain_gated_quant(R4D_GQ_PARAMS) {
     r4d_chain_wait_vec();
     gated_quant_fp8_body<ACT, ROT, I8, SUB>(gu, y, q, s, n, nkb, gu_ld, y_ld, q_ld, s_ld, gcap,
-                                            ucap);
+                                            ucap, live);
     r4d_chain_done();
 }
 #undef R4D_GQ_PARAMS
@@ -971,7 +976,8 @@ static int rmsnorm_quant_launch(long x, long res, long w, long y, long q, long s
 static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n, int mode,
                                   int gu_ld, int y_ld, int q_ld, int s_ld, RadStream stream,
                                   bool rot, bool i8 = false, bool wide = false,
-                                  bool chain = false, float gcap = 0.0f, float ucap = 0.0f) {
+                                  bool chain = false, float gcap = 0.0f, float ucap = 0.0f,
+                                  const int32_t* live = nullptr) {
     int emit_rc = RAD_OK;
     if (!gu || !q || !s) return -1;
     if (M <= 0 || n <= 0) return -2;
@@ -993,7 +999,7 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
     emit_rc = R4D_EMIT(stream, K_, dim3((uint32_t)M), dim3(thr),                                 \
                        0, (const uint16_t*)gu, (uint16_t*)y, (uint8_t*)q,                      \
                        (float*)s, (uint32_t)n, (uint32_t)nkb, (uint32_t)gu_ld, (uint32_t)y_ld,  \
-                       (uint32_t)q_ld, (uint32_t)s_ld, gcap, ucap)
+                       (uint32_t)q_ld, (uint32_t)s_ld, gcap, ucap, live)
 #define R4D_GQ_R(a, R, I, SUB) R4D_GQ_K((gated_quant_fp8_kernel<a, R, I, SUB>))
 /* The rotated forms (int8 codes or E4M3), plain or chained. */
 #define R4D_GQ_C(a, I, SUB)                                                                     \
@@ -1298,7 +1304,9 @@ static int rad_gated_quant_fp8(const RadArgs* a, RadStream stream, bool rot, boo
     const RadTensor* q  = r4d_opt(a, GQ_Q);
     const RadTensor* sc = r4d_opt(a, GQ_S);
     const RadTensor* y  = r4d_opt(a, GQ_Y);
+    const RadTensor* lv = r4d_opt(a, GQ_LIVE);
     if (!gu || !q || !sc) return R4D_NO(RAD_E_INVAL);
+    if (lv && (lv->dtype != RAD_I32 || r4d_numel(lv) < 1)) return R4D_NO(RAD_E_DTYPE);
     /* The codes' dtype picks the quantiser: E4M3, or int8 for an int8 down projection. The two
      * rotated ops each take one: E4M3 for a four-bit expert, int8 for a rotated int8 weight. */
     if (q->dtype != RAD_F8E4M3 && q->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
@@ -1329,7 +1337,8 @@ static int rad_gated_quant_fp8(const RadArgs* a, RadStream stream, bool rot, boo
     const int e = gated_quant_fp8_launch(r4d_addr(gu), y ? r4d_addr(y) : 0, r4d_addr(q),
                                          r4d_addr(sc), (int)M, (int)K, mode, (int)gp, (int)yp,
                                          (int)qp, (int)sp, stream, rot, q->dtype == RAD_I8, wide,
-                                         r4d_geti_or(a, "chain", 0) != 0, (float)gcap, (float)ucap);
+                                         r4d_geti_or(a, "chain", 0) != 0, (float)gcap, (float)ucap,
+                                         lv ? (const int32_t*)lv->data : nullptr);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 
