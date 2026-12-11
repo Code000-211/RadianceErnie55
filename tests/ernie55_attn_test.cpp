@@ -380,4 +380,118 @@ TEST(ernie_dsa_declares_caches_split_kva_neox_before_wht_and_chunked_scoring) {
     CHECK(op_names(bs) == op_names(b));
 }
 
+static std::vector<bool> haz_sim_unordered_attn(const RadBuilder& b, const RadCtx& c) {
+    auto op_sets = [&](size_t idx, std::vector<rad_buf>* rd, std::vector<rad_buf>* wr) {
+        const RecIssue& is = c.issues[idx];
+        const RecOp* o = b.op_of(is.op);
+        if (!o) return;
+        for (const RadOperand& od : is.opd) {
+            if (od.kind != RAD_OPK_BUF || !od.handle) continue;
+            const bool r = std::find(o->reads.begin(), o->reads.end(), od.handle) != o->reads.end();
+            const bool w = std::find(o->writes.begin(), o->writes.end(), od.handle) != o->writes.end();
+            if (r || !w) rd->push_back(od.handle);
+            if (w || !r) wr->push_back(od.handle);
+        }
+    };
+    auto conflict = [](const std::vector<rad_buf>& a, const std::vector<rad_buf>& d) {
+        for (rad_buf x : a)
+            if (std::find(d.begin(), d.end(), x) != d.end()) return true;
+        return false;
+    };
+    std::vector<bool> unord(c.issues.size(), false);
+    std::vector<size_t> infl;
+    int run = 0;
+    for (size_t i = 0; i < c.issues.size(); ++i) {
+        std::vector<rad_buf> rd, wr;
+        op_sets(i, &rd, &wr);
+        bool ok = i > 0 && run < 6;
+        if (ok) {
+            for (size_t f : infl) {
+                std::vector<rad_buf> frd, fwr;
+                op_sets(f, &frd, &fwr);
+                if (conflict(rd, fwr) || conflict(wr, frd) || conflict(wr, fwr)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        unord[i] = ok;
+        if (ok) {
+            infl.push_back(i);
+            ++run;
+        } else {
+            infl.clear();
+            infl.push_back(i);
+            run = 0;
+        }
+    }
+    return unord;
+}
+
+TEST(ernie_hca_interleaves_kv_and_compressor_unordered_and_supports_i8_kv) {
+    /* 1. Verify KV-store + compressor buffers are marked concurrent and interleaved behind Query
+     * stages (q_nq -> q_up -> q_norm_rope) with unordered AQL dispatch simulation. */
+    for (const char* kvd : { "bf16", "i8" }) {
+        RadBuilder b;
+        ernie_attn_encs(b);
+        Names nm("");
+        Geom g = attn_geom(1, 0, 64, 4096);
+        g.kv_dtype = kvd;
+        ErnieHca::Config cfg{};
+        cfg.ratio = 128;
+        cfg.window = 128;
+        TestInput ti = make_in(b, nm, g, 4096);
+        ErnieHca::Wire w{};
+        w.in = ti.in;
+        w.out = decl_b(&b, "out", RAD_BF16, { g.max_tok, 4096 });
+        REQUIRE_EQ(ErnieHca::declare_wire(&b, nm, g, cfg, &w), RAD_OK);
+        ErnieHca hca{};
+        ErnieHca::Caches caches{};
+        REQUIRE_EQ(hca.declare(&b, nm, g, 1, cfg, w, "model.layers.1.self_attn", &caches), RAD_OK);
+
+        for (rad_buf cb : { w.kv_tmp, w.k_raw, w.comp_kg, w.stage, w.page, w.bpos, w.nc })
+            CHECK(std::find(b.concurrent.begin(), b.concurrent.end(), cb) != b.concurrent.end());
+
+        const RecKV* raw_kv = nullptr;
+        const RecKV* comp_kv = nullptr;
+        for (const RecKV& kv : b.kv_groups) {
+            if (kv.name == "kv_hca_raw") raw_kv = &kv;
+            if (kv.name == "kv_hca_comp") comp_kv = &kv;
+        }
+        REQUIRE(raw_kv && comp_kv);
+        CHECK_EQ(raw_kv->d.dtype, std::strcmp(kvd, "i8") == 0 ? (uint32_t)RAD_I8 : (uint32_t)RAD_BF16);
+        CHECK_EQ(comp_kv->d.dtype, (uint32_t)RAD_BF16);
+        const RecOp* kvs = find_op(b, "kv_store");
+        REQUIRE(kvs != nullptr);
+        CHECK_EQ(pstr(kvs, "kv_dtype"), std::string(kvd));
+
+        for (int64_t tok : { (int64_t)1, (int64_t)64 }) {
+            auto k = tok == 1 ? kit(b, { 1 }, {}) : kit(b, {}, { 64 });
+            RadCtx ctx;
+            ctx.b = &b;
+            ctx.batch = &k->b;
+            ti.issue(&ctx, tok);
+            const size_t base = ctx.issues.size();
+            hca.step(&ctx, &k->b);
+            CHECK(ctx.step_fail.empty());
+            CHECK_LINT(b, &ctx);
+            check_schemas(b, ctx);
+            const auto ops = issued_ops(b, ctx);
+            const auto unord = haz_sim_unordered_attn(b, ctx);
+            int n_unord = 0;
+            int idx_work = -1, idx_comp = -1, idx_tail = -1, idx_attn = -1;
+            for (size_t i = base; i < ops.size(); ++i) {
+                if (unord[i]) ++n_unord;
+                if (ops[i] == "qsa_work") idx_work = (int)i;
+                if (ops[i] == "hca_compress") idx_comp = (int)i;
+                if (ops[i] == "qsa_tail_store") idx_tail = (int)i;
+                if (ops[i] == "hca_attn") idx_attn = (int)i;
+            }
+            CHECK(idx_work >= 0 && idx_comp > idx_work && idx_tail > idx_comp &&
+                  idx_attn > idx_tail);
+            CHECK(n_unord >= 4);
+        }
+    }
+}
+
 RAD_TEST_MAIN()

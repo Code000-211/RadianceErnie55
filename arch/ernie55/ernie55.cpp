@@ -39,6 +39,9 @@
 #include "chat.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 
@@ -48,6 +51,81 @@ using namespace rad::arch;
 constexpr int64_t kLayers = 43, kEmbd = 4096, kStreams = 4, kVocab = 201216, kExperts = 512;
 /* Layers 7, 14, 21, 28, 35 and 42 are DSA (`compress_ratios` -2); the rest HCA (128). */
 inline bool is_dsa(int l) { return l > 0 && l % 7 == 0; }
+
+/* 2-piece prefill pipelining (`RADIANCE_ERNIE_PIPE=1`), matching Hy4Flash's kPipeMinRows = 1024
+ * so every piece stays inside the same bucket-table band as the full prefill chunk. */
+constexpr int64_t kPipeMinRows = 1024;
+inline bool pipe_env_on() {
+    const char* e = std::getenv("RADIANCE_ERNIE_PIPE");
+    return e && *e && std::strcmp(e, "0") != 0;
+}
+inline int64_t pipe_min_rows() {
+    const char* e = std::getenv("RADIANCE_ERNIE_PIPE_MIN");
+    const int64_t v = (e && *e) ? std::atoll(e) : 0;
+    return v > 0 ? v : kPipeMinRows;
+}
+inline int64_t pipe_rows(int64_t T) {
+    const char* e = std::getenv("RADIANCE_ERNIE_PIPE_ROWS");
+    if (e && *e) {
+        const int64_t v = std::atoll(e);
+        if (v > 0 && v < T) return ((v + 63) / 64) * 64;
+    }
+    return ((T + 1) / 2 + 63) / 64 * 64;
+}
+inline bool pipe_cut_ok(int64_t n0, int64_t n1) {
+    return n0 >= pipe_min_rows() && n1 >= pipe_min_rows();
+}
+inline bool pipe_lane() {
+    const char* e = std::getenv("RADIANCE_ERNIE_PIPE_LANE");
+    return !(e && *e && e[0] == '0');
+}
+inline void pipe_on1(RadCtx* c, const std::function<void()>& fn) {
+    rad_lane(c, 1);
+    rad_lane_join(c, 0, 1);
+    fn();
+    rad_lane(c, 0);
+}
+inline void pipe_wait1(RadCtx* c) { rad_lane_join(c, 1, 0); }
+inline void pipe_issue(RadCtx* c, const std::function<void()>& fn) {
+    if (pipe_lane()) pipe_on1(c, fn);
+    else fn();
+}
+inline void pipe_join(RadCtx* c) {
+    if (pipe_lane()) pipe_wait1(c);
+}
+
+inline void mhc_read_rows(RadCtx* c, const ManifoldConn& hc, int64_t r0, int64_t n) {
+    RAD_ISSUE_N(c, hc.op_pre, n, brow_slice(hc.w.h, r0, n, hc.c.hc * hc.g.n_embd), RAD_W(hc.w_fn),
+                RAD_W(hc.w_scale), RAD_W(hc.w_base), brow_slice(hc.w.x, r0, n, hc.g.n_embd),
+                brow_slice(hc.w.post, r0, n, hc.c.hc),
+                brow_slice(hc.w.comb, r0, n, hc.c.hc * hc.c.hc));
+}
+template <class ActT>
+inline void mhc_read_nq_rows(RadCtx* c, const ManifoldConn& hc, int64_t r0, int64_t n,
+                             rad_weight gain, const ActT& act) {
+    if (act.x)
+        RAD_ISSUE_N(c, hc.op_pre_nq, n, brow_slice(hc.w.h, r0, n, hc.c.hc * hc.g.n_embd),
+                    RAD_W(hc.w_fn), RAD_W(hc.w_scale), RAD_W(hc.w_base), RAD_W(gain),
+                    brow_slice(hc.w.x, r0, n, hc.g.n_embd), brow_slice(hc.w.post, r0, n, hc.c.hc),
+                    brow_slice(hc.w.comb, r0, n, hc.c.hc * hc.c.hc),
+                    brow_slice(act.cq(), r0, n, hc.g.n_embd),
+                    brow_slice(act.cs(), r0, n, hc.g.n_embd / act.cg()),
+                    brow_slice(act.x, r0, n, hc.g.n_embd));
+    else
+        RAD_ISSUE_N(c, hc.op_pre_nq, n, brow_slice(hc.w.h, r0, n, hc.c.hc * hc.g.n_embd),
+                    RAD_W(hc.w_fn), RAD_W(hc.w_scale), RAD_W(hc.w_base), RAD_W(gain),
+                    brow_slice(hc.w.x, r0, n, hc.g.n_embd), brow_slice(hc.w.post, r0, n, hc.c.hc),
+                    brow_slice(hc.w.comb, r0, n, hc.c.hc * hc.c.hc),
+                    brow_slice(act.cq(), r0, n, hc.g.n_embd),
+                    brow_slice(act.cs(), r0, n, hc.g.n_embd / act.cg()));
+}
+inline void mhc_write_rows(RadCtx* c, const ManifoldConn& hc, int64_t r0, int64_t n) {
+    RAD_ISSUE_N(c, hc.op_post, n, brow_slice(hc.w.y, r0, n, hc.g.n_embd),
+                brow_slice(hc.w.h, r0, n, hc.c.hc * hc.g.n_embd),
+                brow_slice(hc.w.post, r0, n, hc.c.hc),
+                brow_slice(hc.w.comb, r0, n, hc.c.hc * hc.c.hc),
+                brow_slice(hc.w.out, r0, n, hc.c.hc * hc.g.n_embd));
+}
 
 struct Layer {
     bool dsa = false;
@@ -113,6 +191,8 @@ struct Model {
      * 43..45 via RAD_DRAFT_HISTORY): the trunk writes tapped layer means into `taps`. */
     bool draft = false;
     bool draft_calib = false;
+    bool calib_trunk = false;
+    bool pipe_on = false;
     int tap_at[ErnieDspark::kTaps] = {};
     rad_buf taps = 0;
     rad_op op_tap[ErnieDspark::kTaps] = {};
@@ -180,7 +260,7 @@ static int block_wires(RadBuilder* b, Model& m) {
     RAD_ARCH_TRY(ErnieHca::declare_wire(b, nm, g, m.hca_cfg, &m.hw));
     RAD_ARCH_TRY(ErnieDsa::declare_wire(b, nm, g, &m.dw, m.score_tok));
     if (!g.attn_zero) {
-        RAD_ARCH_TRY(ErnieDense::declare_wire(b, nm, g, &m.fw));
+        RAD_ARCH_TRY(ErnieDense::declare_wire(b, nm, g, &m.fw, m.calib_trunk));
     }
     m.mw.in = m.act;
     m.mw.out = m.y;
@@ -364,7 +444,7 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, int l) {
         RAD_ARCH_TRY(lay.ffn_hc.declare_pre_nq(b, lay.ffn_gain, m.act));
     }
     if (l == 0)
-        RAD_ARCH_TRY(lay.dense.declare(b, nm, g, l, m.fw, nm.ckpt("%s.mlp", pre)));
+        RAD_ARCH_TRY(lay.dense.declare(b, nm, g, l, m.fw, nm.ckpt("%s.mlp", pre), m.calib_trunk));
     else
         RAD_ARCH_TRY(lay.moe.declare(b, nm, g, l, m.moe_cfg, m.mw,
                                      nm.ckpt("%s.block_sparse_moe", pre)));
@@ -831,7 +911,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             "GEMMs by --expert-profile: every rank serves its experts as one "
                             "cohort a rate\n");
     }
-    const bool span_step = ctx->span_pass_step != 0 && !(ctx->calib_dir && *ctx->calib_dir);
+    const bool calib_dir = ctx->calib_dir && *ctx->calib_dir;
+    const bool calib_exp_only = calib_dir && ctx->calib_layer_hi > 0 && ctx->calib_layer_lo >= 1;
+    m.calib_trunk = calib_dir && !calib_exp_only;
+    if (m.calib_trunk) m.moe_cfg.calib_sff = true;
+    const bool span_step = ctx->span_pass_step != 0 && !calib_dir;
     m.moe_cfg.rows = span_step ? g.max_tok : std::min<int64_t>(g.max_tok, 1024);
     m.moe_cfg.reduce = world > 1;
     /* Probe the trunk (IQ8R vs block-FP8) and routed experts (MXFP4 vs IQR-V4/IQ3R-S) on layer 1. */
@@ -928,7 +1012,25 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              { m.x }, { m.h0 })
         : copy(b, g, m.x, m.h0);
     if (!m.expand) return RAD_E_INVAL;
+    m.pipe_on = pipe_env_on() && world > 1 && !m.calib.on && !m.exp_calib.on && !m.draft_calib;
+    if (m.pipe_on) RAD_ARCH_TRY(rad_lane1_window_begin(b));
     for (int l = 0; l < kLayers; ++l) RAD_ARCH_TRY(layer(b, m, m.layers[l], l));
+    if (m.pipe_on) {
+        RAD_ARCH_TRY(rad_lane1_window_end(b));
+        for (rad_buf v : { m.h0, m.h1, m.x, m.y, m.post, m.comb,
+                           m.act.x, m.act.q, m.act.s, m.act.q8, m.act.s8,
+                           m.mw.logits, m.mw.router_y, m.mw.sgu,
+                           m.mw.sff.x, m.mw.sff.q, m.mw.sff.s, m.mw.sff.q8, m.mw.sff.s8,
+                           m.mw.sout,
+                           m.mw.lat.x, m.mw.lat.q, m.mw.lat.s, m.mw.lat.q8, m.mw.lat.s8,
+                           m.mw.ln.x, m.mw.ln.q, m.mw.ln.s, m.mw.ln.q8, m.mw.ln.s8,
+                           m.mw.moe.ids, m.mw.moe.ew, m.mw.moe.sorted, m.mw.moe.eoff,
+                           m.mw.moe.egu, m.mw.moe.eff.x, m.mw.moe.eff.q, m.mw.moe.eff.s,
+                           m.mw.moe.eff.q8, m.mw.moe.eff.s8, m.mw.moe.edn })
+            if (v) RAD_ARCH_TRY(rad_buf_concurrent(b, v));
+    }
+    for (int l = 1; l + 1 < kLayers; ++l)
+        m.layers[l].moe.xp_next = &m.layers[l + 1].moe;
     /* Every rank keeps every paged cache whole when all ranks run attention (the trunk is
      * replicated); under attn_world < world (expert-only rank 2) mark all 5 paged groups zero on
      * rank 2 and skip replicated so TierExec lays out per-rank windows cleanly. */
@@ -976,6 +1078,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
         for (int i = 0; i < kStreams; ++i)
             RAD_ISSUE_N(c, m.expand, T, brows(m.x, T), bcol(m.h0, i * kEmbd, kEmbd, T));
     }
+    const int64_t n0 = m.pipe_on ? pipe_rows(T) : 0;
+    const int64_t n1 = m.pipe_on ? (T - n0) : 0;
+    const bool pipe = m.pipe_on && batch->phase == RAD_PHASE_PREFILL && !batch->ckpt_cut &&
+                      pipe_cut_ok(n0, n1);
     for (int i = 0; i < kLayers; ++i) {
         auto& l = m.layers[i];
         if (m.zero_y) {
@@ -1007,11 +1113,49 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         /* The split inputs join their gather on every rank, before the attention all_reduce. */
         if (l.cs_gated >= 0) m.calib.tap(c, (size_t)l.cs_gated, T);
+        if (pipe && i > 0) {
+            auto j_mid = [&](int64_t r0, int64_t n) {
+                if (m.attn_ar)
+                    RAD_ISSUE_N(c, m.attn_ar, n * kEmbd, brow_slice(m.y, r0, n, kEmbd), RAD_NONE);
+                mhc_write_rows(c, l.attn_hc, r0, n);
+                if (l.ffn_hc.op_pre_nq) {
+                    mhc_read_nq_rows(c, l.ffn_hc, r0, n, l.ffn_gain, m.act);
+                } else {
+                    mhc_read_rows(c, l.ffn_hc, r0, n);
+                    l.ffn_nq.step(c, T, l.ffn_gain, m.x, m.act, r0, n);
+                }
+            };
+            auto j_end = [&](int64_t r0, int64_t n) {
+                l.moe.step_piece_tail(c, T, r0, n);
+                mhc_write_rows(c, l.ffn_hc, r0, n);
+            };
+            pipe_issue(c, [&] { j_mid(0, n0); });
+            pipe_join(c);
+            pipe_issue(c, [&] { j_mid(n0, n1); });
+            l.moe.step_piece_body(c, batch, 0, n0, false);
+            pipe_join(c);
+            pipe_issue(c, [&] { j_end(0, n0); });
+            l.moe.step_piece_body(c, batch, n0, n1, true);
+            pipe_join(c);
+            pipe_issue(c, [&] { j_end(n0, n1); });
+            pipe_join(c);
+            for (int t = 0; (m.draft || m.draft_calib) && !m.g.attn_zero && t < ErnieDspark::kTaps;
+                 ++t)
+                if (m.tap_at[t] == i) ErnieDspark::issue_tap(c, m.op_tap[t], m.h0, m.taps, t, T);
+            continue;
+        }
         if (m.ar_post_attn && T <= 32) {
             RAD_ISSUE_N(c, m.ar_post_attn, T, brows(m.y, T), brows(m.h0, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h1, T));
         } else {
-            if (m.attn_ar) RAD_ISSUE_N(c, m.attn_ar, T * kEmbd, brows(m.y, T), RAD_NONE);
+            if (m.attn_ar) {
+                if (pipe) {
+                    pipe_issue(c, [&] { RAD_ISSUE_N(c, m.attn_ar, T * kEmbd, brows(m.y, T), RAD_NONE); });
+                    pipe_join(c);
+                } else {
+                    RAD_ISSUE_N(c, m.attn_ar, T * kEmbd, brows(m.y, T), RAD_NONE);
+                }
+            }
             l.attn_hc.write(c, T);
         }
         if (i == 0) {
@@ -1033,7 +1177,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 RAD_ISSUE_N(c, m.ar_post_l0, T, brows(m.y, T), brows(m.h1, T), brows(m.post, T),
                             brows(m.comb, T), brows(m.h0, T));
             } else {
-                if (m.attn_ar) RAD_ISSUE_N(c, m.attn_ar, T * kEmbd, brows(m.y, T), RAD_NONE);
+                if (m.attn_ar) {
+                    if (pipe) {
+                        pipe_issue(c, [&] { RAD_ISSUE_N(c, m.attn_ar, T * kEmbd, brows(m.y, T), RAD_NONE); });
+                        pipe_join(c);
+                    } else {
+                        RAD_ISSUE_N(c, m.attn_ar, T * kEmbd, brows(m.y, T), RAD_NONE);
+                    }
+                }
                 l.ffn_hc.write(c, T);
             }
         } else {

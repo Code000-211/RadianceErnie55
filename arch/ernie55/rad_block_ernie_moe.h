@@ -50,8 +50,10 @@
 #include <arch/rad_block_moe_q.h>
 #include <arch/rad_glm_tp.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <vector>
 
 namespace rad {
@@ -80,13 +82,15 @@ struct ErnieGlu {
                 const char* down_base, const char* src_gate, const char* src_up,
                 const char* src_down, int64_t width, const ActQ& input, rad_buf gate_up_out,
                 const ActQ& inter, rad_buf output, int shard_row = RAD_SHARD_NONE,
-                int shard_col = RAD_SHARD_NONE, int64_t span_off = 0, int64_t full_width = 0) {
+                int shard_col = RAD_SHARD_NONE, int64_t span_off = 0, int64_t full_width = 0,
+                bool want_bf16 = false, const char* ff_x_name = nullptr,
+                rad_buf* ff_x_slot = nullptr) {
         in = input;
         ff = inter;
         gu = gate_up_out;
         out = output;
         n_ff = width;
-        if (!in.x || !in.cq() || !in.cs() || !gu || !ff.x ||
+        if (!in.x || !in.cq() || !in.cs() || !gu ||
             (g.i8_group ? !(ff.q8 && ff.s8) : !(ff.q && ff.s)) || !out || n_ff <= 0)
             return RAD_E_INVAL;
         const RadWeightGroup grp = grp_layer(layer);
@@ -104,7 +108,23 @@ struct ErnieGlu {
         act.silu_only = g.i8_group != 0 && !ff.q8_fed;
         act.situ_beta = ErnieFfnShape::kSituBeta;
         act.situ_linear_beta = ErnieFfnShape::kSituLinearBeta;
-        RAD_ARCH_TRY(act.declare(b, g, gu, ff, n_ff, "situ", 0, act.silu_only));
+        const bool need_bf16 = act.silu_only || want_bf16;
+        auto ensure_ff_x = [&]() {
+            if (ff.x) return true;
+            if (!ff_x_name) return false;
+            if (ff_x_slot && *ff_x_slot) {
+                ff.x = *ff_x_slot;
+                return true;
+            }
+            ff.x = decl_b(b, nm.f("%s", ff_x_name), RAD_BF16, { g.max_tok, n_ff });
+            if (ff.x && ff_x_slot) *ff_x_slot = ff.x;
+            return ff.x != 0;
+        };
+        if (!ff.x && need_bf16 && !ensure_ff_x()) return RAD_E_INVAL;
+        int rc = act.declare(b, g, gu, ff, n_ff, "situ", 0, need_bf16);
+        if (rc != RAD_OK && !ff.x && !need_bf16 && ensure_ff_x())
+            rc = act.declare(b, g, gu, ff, n_ff, "situ", 0, need_bf16);
+        RAD_ARCH_TRY(rc);
         const int64_t d_hi = shard_col != RAD_SHARD_NONE ? span_off + n_ff : 0;
         return down.declare(b, nm, g, down_base, g.n_embd, n_ff, shard_col, grp, { src_down },
                             ff, out, 0, {}, span_off, d_hi);
@@ -118,6 +138,50 @@ struct ErnieGlu {
         act.step(c, gu, T);
         down.step(c, ff, out, T);
     }
+    void step_after_gu_rows(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
+        act.step(c, gu, T, r0, rows);
+        down.step(c, ff, out, T, r0, rows);
+    }
+    void step_act_stage(RadCtx* c, int64_t T, int64_t r0, int64_t rows, int k) const {
+        if (rows <= 0) rows = T - r0;
+        if (k == 0) {
+            if (act.op_q) {
+                RAD_ISSUE_N(c, act.op, rows, brow_slice(gu, r0, rows, 2 * n_ff),
+                            brow_slice(act.a.x, r0, rows, n_ff));
+            } else {
+                act.step(c, gu, T, r0, rows);
+            }
+        } else if (k == 1) {
+            if (act.op_q) {
+                RAD_ISSUE_N(c, act.op_q, rows, brow_slice(act.a.x, r0, rows, n_ff),
+                            brow_slice(act.a.cq(), r0, rows, n_ff),
+                            brow_slice(act.a.cs(), r0, rows, n_ff / act.a.cg()));
+            }
+        } else {
+            down.step(c, ff, out, T, r0, rows);
+        }
+    }
+    bool writes_own_only() const {
+        return !gate_up.op_q && !gate_up.op2 && !down.op_q && !down.op2;
+    }
+    int mark_concurrent(RadBuilder* b, rad_buf y) const {
+        for (rad_buf v : { gu, y, ff.x, ff.q, ff.s, ff.q8, ff.s8, act.a.x, act.a.q, act.a.s,
+                           act.a.q8, act.a.s8 })
+            if (v) RAD_ARCH_TRY(rad_buf_concurrent(b, v));
+        return RAD_OK;
+    }
+};
+
+struct ErnieSharedSide {
+    RadCtx*         c = nullptr;
+    const ErnieGlu* m = nullptr;
+    int64_t         T = 0, r0 = 0, rows = 0;
+    int             next = 0;
+    void upto(int k) {
+        while (next <= k && next < 3) m->step_act_stage(c, T, r0, rows, next++);
+    }
+    void flush() { upto(2); }
+    static void at(void* u, int k) { static_cast<ErnieSharedSide*>(u)->upto(k); }
 };
 
 /* The block input every ERNIE feed-forward reads: the post-attention norm's bf16 row and its
@@ -169,21 +233,23 @@ struct ErnieDense {
     }
 
     /* Declares the scratch (gu, ff) once; `in` and `out` are the caller's and left as they are. */
-    static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, Wire* w) {
+    static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, Wire* w,
+                            bool calib_ff = false) {
         if (!b || !w) return RAD_E_INVAL;
         int aw = 1;
         const bool sharded = !g.attn_zero && sharded_world(g, &aw);
         const int64_t T = g.max_tok;
         const int64_t F = sharded ? ErnieFfnShape::kDenseFF / aw : ErnieFfnShape::kDenseFF;
         w->gu = decl_b(b, nm.f("ernie_dense.gate_up"), RAD_BF16, { T, 2 * F });
-        w->ff.x = decl_b(b, nm.f("ernie_dense.ff"), RAD_BF16, { T, F });
-        if (!w->gu || !w->ff.x) return RAD_E_INVAL;
+        const bool keep_ff_x = calib_ff || !g.i8_group || !rad_op_declared(b, "gated_had_quant_i8g");
+        w->ff.x = keep_ff_x ? decl_b(b, nm.f("ernie_dense.ff"), RAD_BF16, { T, F }) : 0;
+        if (!w->gu || (keep_ff_x && !w->ff.x)) return RAD_E_INVAL;
         return w->ff.declare_trunk(b, nm, g, "ernie_dense.ff", F);
     }
 
     /* `ckpt_mlp`: "model.layers.0.mlp". */
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
-                const char* ckpt_mlp) {
+                const char* ckpt_mlp, bool calib_ff = false) {
         g = geom;
         w = wire;
         layer = l;
@@ -195,14 +261,17 @@ struct ErnieDense {
         if (sharded && ErnieFfnShape::kDenseFF % aw != 0) return RAD_E_UNSUPPORTED;
         const int64_t F = sharded ? ErnieFfnShape::kDenseFF / aw : ErnieFfnShape::kDenseFF;
         const int64_t off = sharded ? (int64_t)g.attn_rank * F : 0;
-        return glu.declare(b, nm, g, l, nm.f("blk.%d.ffn_gate_up", l), nm.f("blk.%d.ffn_down", l),
-                           nm.ckpt("%s.gate_proj.weight", ckpt_mlp),
-                           nm.ckpt("%s.up_proj.weight", ckpt_mlp),
-                           nm.ckpt("%s.down_proj.weight", ckpt_mlp), F,
-                           w.in, w.gu, w.ff, w.out,
-                           sharded ? RAD_SHARD_ROW : RAD_SHARD_NONE,
-                           sharded ? RAD_SHARD_COL : RAD_SHARD_NONE,
-                           off, ErnieFfnShape::kDenseFF);
+        const int rc = glu.declare(b, nm, g, l, nm.f("blk.%d.ffn_gate_up", l),
+                                   nm.f("blk.%d.ffn_down", l),
+                                   nm.ckpt("%s.gate_proj.weight", ckpt_mlp),
+                                   nm.ckpt("%s.up_proj.weight", ckpt_mlp),
+                                   nm.ckpt("%s.down_proj.weight", ckpt_mlp), F,
+                                   w.in, w.gu, w.ff, w.out,
+                                   sharded ? RAD_SHARD_ROW : RAD_SHARD_NONE,
+                                   sharded ? RAD_SHARD_COL : RAD_SHARD_NONE,
+                                   off, ErnieFfnShape::kDenseFF,
+                                   calib_ff, "ernie_dense.ff", &w.ff.x);
+        return rc;
     }
 
     /* act.in -> out, overwriting out. */
@@ -233,6 +302,8 @@ struct ErnieMoe {
         /* True for experts on the int8 grid (IQR-V4 / IQ3R-S / IQ8R / rotated 4-bit, rotated i8
          * group-128 activations); false for MXFP4. */
         bool    expert_iqr = false;
+        /* Keep `ernie_moe.shared_ff` bf16 plane materialized (needed when `--calib-dir` taps sff.x). */
+        bool    calib_sff = false;
         /* Cached expert-format probe state (avoids re-mapping the probed expert on layer `probed_layer`). */
         int64_t probed_layer = -1, probed_expert = 0, probed_count = 0;
         bool    probed_i8 = false, probed_iqr = false, probed_w4 = false, probed_nl = false,
@@ -253,6 +324,7 @@ struct ErnieMoe {
         /* The routed arm's planes (ids, f32 ew, eoff, ecnt, sorted, egu, eff at group 32, edn);
          * its `h` is `lat`, set at declare. */
         MoeQ::Wire moe{};
+        std::shared_ptr<rad_buf> sff_x_slot{};
     };
 
     Geom   g{};
@@ -265,6 +337,7 @@ struct ErnieMoe {
     rad_op op_ffn_multi = 0;
     int64_t topk_scatter_rows = 0;
     bool   router_iq8r = false;
+    bool   shared_side_ok = false;
     ErnieGlu      shared{};
     LinearQ       fc1{}, fc2{};
     QuantAct      lat_q{};
@@ -272,6 +345,10 @@ struct ErnieMoe {
     MoeQ          moe{};
     int64_t       shard_n = 0, shard_off = 0;
     rad_op        op_trunk_ar = 0;
+    RadPrefetchNext        xp{};
+    std::vector<rad_weight> xp_parts{};
+    std::vector<int32_t>    xp_count_at{};
+    const ErnieMoe*         xp_next = nullptr;
 
     static int64_t shard_span(const Geom& g, int64_t* off) {
         using S = ErnieFfnShape;
@@ -319,12 +396,15 @@ struct ErnieMoe {
         w->logits = decl_b(b, nm.f("ernie_moe.logits"), RAD_F32, { T, 2 * S::kExperts });
         w->router_y = decl_b(b, nm.f("ernie_moe.router_y"), RAD_BF16, { T, 2 * S::kExperts });
         w->sgu = decl_b(b, nm.f("ernie_moe.shared_gate_up"), RAD_BF16, { T, 2 * sff_w });
-        w->sff.x = decl_b(b, nm.f("ernie_moe.shared_ff"), RAD_BF16, { T, sff_w });
+        const bool keep_sff_x = c.calib_sff || !g.i8_group ||
+                                !rad_op_declared(b, "gated_had_quant_i8g");
+        w->sff.x = keep_sff_x ? decl_b(b, nm.f("ernie_moe.shared_ff"), RAD_BF16, { T, sff_w }) : 0;
+        w->sff_x_slot = std::make_shared<rad_buf>(w->sff.x);
         w->sout = decl_b(b, nm.f("ernie_moe.shared_out"), RAD_BF16, { T, S::kEmbd });
         w->lat.x = decl_b(b, nm.f("ernie_moe.latent"), RAD_BF16, { T, S::kLatent });
         w->ln.x = decl_b(b, nm.f("ernie_moe.latent_norm"), RAD_BF16, { T, S::kLatent });
-        if (!w->logits || !w->router_y || !w->sgu || !w->sff.x || !w->sout || !w->lat.x ||
-            !w->ln.x)
+        if (!w->logits || !w->router_y || !w->sgu || (keep_sff_x && !w->sff.x) || !w->sout ||
+            !w->lat.x || !w->ln.x)
             return RAD_E_INVAL;
         auto decl_exp_act = [&](ActQ& a, const char* name, int64_t width, int64_t rows) {
             if (c.expert_iqr)
@@ -554,7 +634,9 @@ struct ErnieMoe {
                                     w.in, w.sgu, w.sff, w.sout,
                                     shard_n ? RAD_SHARD_ROW : RAD_SHARD_NONE,
                                     shard_n ? RAD_SHARD_COL : RAD_SHARD_NONE, shard_off,
-                                    S::kSharedFF));
+                                    S::kSharedFF, cfg.calib_sff, "ernie_moe.shared_ff",
+                                    w.sff_x_slot ? w.sff_x_slot.get() : nullptr));
+        w.sff.x = shared.ff.x;
 
         /* ---- fc1 into the latent, and its codes for the routed gate_up (rotated i8/128 or MXFP8). */
         RAD_ARCH_TRY(fc1.declare(b, nm, g, nm.f("blk.%d.ffn_latent_in", l), S::kLatent, S::kEmbd,
@@ -696,16 +778,70 @@ struct ErnieMoe {
          * op_add folds them locally before one collective reduces w.out (or callers fuse that
          * collective with ffn_hc.write via ar_mhc_post at world == 3). Exact across every rank. */
         if (shard_n) op_trunk_ar = GlmTp::reduce(b, g, w.out, true);
-        return shard_n && !op_trunk_ar ? RAD_E_INVAL : RAD_OK;
+        if (shard_n && !op_trunk_ar) return RAD_E_INVAL;
+
+        /* SharedSide runs shared.act and shared.down unordered inside MoeQ::pass over
+         * non-aliased buffers when shared writes only its own planes and calibration isn't active. */
+        shared_side_ok = shared.writes_own_only() && !cfg.calib_sff;
+        if (shared_side_ok) RAD_ARCH_TRY(shared.mark_concurrent(b, w.sout));
+
+        /* Cross-layer expert prefetch view (`xp`) over ERNIE's dual router [gate | gate_1] in
+         * `ep_order` label order (matching MoeQ's label_ids / reg mapping). */
+        if (!moe.act_bf16() && moe.c.n_expert_all > 0 && moe.n_reg > 0 && moe.prot.empty()) {
+            const int64_t na = moe.c.n_expert_all;
+            xp_parts.assign((size_t)(na * 4), 0);
+            xp_count_at.assign((size_t)na, -1);
+            for (int64_t s = 0; s < moe.n_reg; ++s) {
+                const int64_t e = moe.c.expert_base + s;
+                if (e < 0 || e >= na) continue;
+                xp_parts[(size_t)(e * 4 + 0)] = moe.w_gu[(size_t)s];
+                xp_parts[(size_t)(e * 4 + 1)] = moe.w_gus[(size_t)s];
+                xp_parts[(size_t)(e * 4 + 2)] = moe.w_dn[(size_t)s];
+                xp_parts[(size_t)(e * 4 + 3)] = moe.w_dns[(size_t)s];
+                xp_count_at[(size_t)e] = (int32_t)s;
+            }
+            xp.layer = l;
+            xp.router = w_router;
+            xp.n_expert = na;
+            xp.top_k = moe.c.top_k;
+            xp.n_parts = 4;
+            xp.parts = xp_parts.data();
+            xp.count_at = xp_count_at.data();
+#ifdef RAD_XP_DUAL_ROUTER
+            xp.router_s = router_iq8r ? w_router_s : 0;
+            xp.bias = w_bias;
+            xp.g8 = router_iq8r ? w.in.g8 : 0;
+            xp.dual = 1;
+#endif
+        }
+        return RAD_OK;
     }
 
-    /* act.in -> out, overwriting out. In declaration order. With `ar_taken`, skips op_trunk_ar so
-     * the caller can fuse the reduction into ar_mhc_post. */
+    void issue_xp(RadCtx* c, int64_t r0, int64_t rows) const {
+#ifdef RAD_XP_DUAL_ROUTER
+        if (!xp_next || xp_next->xp.n_parts <= 0 || rows <= 0) return;
+        const int64_t n = (moe.c.rows > 0 && rows > moe.c.rows) ? moe.c.rows : rows;
+        if (xp_next->xp.g8 > 0 && w.in.q8 && w.in.s8)
+            (void)rad_expert_prefetch_q8(c, &xp_next->xp, w.in.q8, w.in.s8, r0, n,
+                                         ErnieFfnShape::kEmbd);
+        else if (xp_next->xp.g8 == 0 && w.in.x)
+            (void)rad_expert_prefetch(c, &xp_next->xp, w.in.x, r0, n, ErnieFfnShape::kEmbd);
+#else
+        (void)c;
+        (void)r0;
+        (void)rows;
+#endif
+    }
+
+    /* act.in -> out, overwriting out. With `ar_taken`, skips op_trunk_ar so the caller can fuse
+     * the reduction into ar_mhc_post. */
     void step(RadCtx* c, const RadBatch* batch, bool ar_taken = false) const {
         using S = ErnieFfnShape;
         const int64_t T = batch->n_tok;
         const rad_buf r_logits = (router_iq8r && !op_router_cast) ? w.router_y : w.logits;
         const bool topk_fused = op_topk_scatter && T <= topk_scatter_rows;
+        const bool use_shared_side = shared_side_ok && T <= moe.c.rows;
+        issue_xp(c, 0, T);
         if (op_ffn_multi && T <= kMultiMaxM) {
             RAD_ISSUE_N(c, op_ffn_multi, T,
                         brow_slice(w.in.q8, 0, T, S::kEmbd),
@@ -724,7 +860,7 @@ struct ErnieMoe {
             if (!topk_fused)
                 RAD_ISSUE_N(c, op_topk, T, brows(r_logits, T), RAD_W(w_bias), RAD_W(w_scale),
                             brows(w.moe.ids, T), brows(w.moe.ew, T));
-            shared.step_after_gu(c, T);
+            if (!use_shared_side) shared.step_after_gu(c, T);
             lat_q.step(c, T);
         } else {
             if (router_iq8r) {
@@ -740,7 +876,10 @@ struct ErnieMoe {
             if (!topk_fused)
                 RAD_ISSUE_N(c, op_topk, T, brows(r_logits, T), RAD_W(w_bias), RAD_W(w_scale),
                             brows(w.moe.ids, T), brows(w.moe.ew, T));
-            shared.step(c, T);
+            if (use_shared_side)
+                shared.gate_up.step(c, w.in, w.sgu, T);
+            else
+                shared.step(c, T);
             fc1.step(c, w.in, w.lat.x, T);
             lat_q.step(c, T);
         }
@@ -753,7 +892,14 @@ struct ErnieMoe {
                         brows(w.moe.sorted, T * S::kTopK), brows(w.moe.eoff, cfg.n_expert + 1),
                         ecnt);
         }
-        moe.step(c, batch, topk_fused);
+        if (use_shared_side) {
+            ErnieSharedSide ss{ c, &shared, T, 0, T, 0 };
+            SideOps side{ &ErnieSharedSide::at, &ss };
+            moe.step(c, batch, topk_fused, &side);
+            ss.flush();
+        } else {
+            moe.step(c, batch, topk_fused);
+        }
         ln_nq.step(c, T, w_lnorm, w.lat.x, w.ln);
         fc2.step(c, w.ln, w.out, T);
         RAD_ISSUE_N(c, op_add, T, brow_slice(w.out, 0, T, S::kEmbd),
@@ -763,6 +909,76 @@ struct ErnieMoe {
          * other earlier. */
         if (op_trunk_ar && !ar_taken)
             RAD_ISSUE_N(c, op_trunk_ar, T * S::kEmbd, brows(w.out, T), RAD_NONE);
+    }
+
+    /* Pipelined prefill piece body over rows [r0, r0 + n): router, topk/scatter, fc1, shared arm,
+     * and routed MoeQ::pass (with own_ar=false) in moe.c.rows chunks. Reads only w.in[r0, r0+n). */
+    void step_piece_body(RadCtx* c, const RadBatch* batch, int64_t r0, int64_t n,
+                         bool report) const {
+        using S = ErnieFfnShape;
+        const int64_t T = batch->n_tok;
+        const rad_buf r_logits = (router_iq8r && !op_router_cast) ? w.router_y : w.logits;
+        const int64_t step_c = moe.c.rows > 0 ? moe.c.rows : n;
+        for (int64_t off = 0; off < n; off += step_c) {
+            const int64_t rr = r0 + off;
+            const int64_t ck = (n - off < step_c) ? (n - off) : step_c;
+            const bool topk_fused = op_topk_scatter && ck <= topk_scatter_rows;
+            if (off == 0 && r0 == 0) issue_xp(c, rr, ck);
+            if (router_iq8r) {
+                RAD_ISSUE_N(c, op_router, ck, brow_slice(w.in.q8, rr, ck, S::kEmbd),
+                            brow_slice(w.in.s8, rr, ck, S::kEmbd / w.in.g8), RAD_W(w_router),
+                            RAD_W(w_router_s), brow_slice(w.router_y, rr, ck, 2 * S::kExperts),
+                            RAD_NONE, RAD_NONE);
+                if (op_router_cast)
+                    RAD_ISSUE_N(c, op_router_cast, ck,
+                                brow_slice(w.router_y, rr, ck, 2 * S::kExperts),
+                                brow_slice(w.logits, rr, ck, 2 * S::kExperts));
+            } else {
+                RAD_ISSUE_N(c, op_router, ck, brow_slice(w.in.x, rr, ck, S::kEmbd),
+                            RAD_W(w_router), brow_slice(w.logits, rr, ck, 2 * S::kExperts));
+            }
+            if (!topk_fused)
+                RAD_ISSUE_N(c, op_topk, ck, brow_slice(r_logits, rr, ck, 2 * S::kExperts),
+                            RAD_W(w_bias), RAD_W(w_scale),
+                            brow_slice(w.moe.ids, rr, ck, S::kTopK),
+                            brow_slice(w.moe.ew, rr, ck, S::kTopK));
+            fc1.step(c, w.in, w.lat.x, T, rr, ck);
+            lat_q.step_n(c, T, rr, ck);
+            if (topk_fused) {
+                const RadOperand ecnt = w.moe.ecnt_pitch > 0
+                    ? brow_slice(w.moe.ecnt, layer, 1, w.moe.ecnt_pitch)
+                    : brows(w.moe.ecnt, cfg.n_expert);
+                RAD_ISSUE_N(c, op_topk_scatter, ck,
+                            brow_slice(r_logits, rr, ck, 2 * S::kExperts), RAD_W(w_bias),
+                            RAD_W(w_scale), brow_slice(w.moe.ids, rr, ck, S::kTopK),
+                            brow_slice(w.moe.ew, rr, ck, S::kTopK),
+                            brows(w.moe.sorted, ck * S::kTopK),
+                            brows(w.moe.eoff, cfg.n_expert + 1), ecnt);
+            }
+            shared.gate_up.step(c, w.in, w.sgu, T, rr, ck);
+            if (shared_side_ok && ck <= moe.c.rows) {
+                ErnieSharedSide ss{ c, &shared, T, rr, ck, 0 };
+                SideOps side{ &ErnieSharedSide::at, &ss };
+                moe.pass(c, T, rr, ck, false, nullptr, topk_fused, &side);
+                ss.flush();
+            } else {
+                moe.pass(c, T, rr, ck, false, nullptr, topk_fused, nullptr);
+                shared.step_after_gu_rows(c, T, rr, ck);
+            }
+        }
+        if (report) moe.route_report(c);
+    }
+
+    /* Pipelined prefill piece tail over rows [r0, r0 + n): latent_norm, fc2, add, trunk_ar. */
+    void step_piece_tail(RadCtx* c, int64_t T, int64_t r0, int64_t n) const {
+        using S = ErnieFfnShape;
+        ln_nq.step(c, T, w_lnorm, w.lat.x, w.ln, r0, n);
+        fc2.step(c, w.ln, w.out, T, r0, n);
+        RAD_ISSUE_N(c, op_add, n, brow_slice(w.out, r0, n, S::kEmbd),
+                    brow_slice(w.sout, r0, n, S::kEmbd), brow_slice(w.out, r0, n, S::kEmbd));
+        if (op_trunk_ar)
+            RAD_ISSUE_N(c, op_trunk_ar, n * S::kEmbd, brow_slice(w.out, r0, n, S::kEmbd),
+                        RAD_NONE);
     }
 };
 
