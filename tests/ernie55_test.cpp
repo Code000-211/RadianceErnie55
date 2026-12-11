@@ -1524,8 +1524,15 @@ TEST(ernie55_arena_pack_persist_shrink_inplace_q_and_dead_bf16_elimination) {
             CHECK_EQ(m.layers[7].sparse.w.o_mix, (rad_buf)0);
         }
 
-        /* 4. Preserved 848fc41 SideOps + HCA KV/comp rad_buf_concurrent. */
+        /* 4. Preserved 848fc41 SideOps + HCA KV/comp rad_buf_concurrent (shared, not 37x pinned). */
         CHECK(m.layers[1].moe.shared_side_ok);
+        CHECK_EQ(m.layers[0].hca.w.kv_tmp, m.layers[2].hca.w.kv_tmp);
+        CHECK_EQ(m.layers[1].moe.w.sgu, m.layers[2].moe.w.sgu);
+        if (m.pipe_on && m.attn_ar_ov != 0) {
+            CHECK(b.lane1_w0 > 0);
+            CHECK((int32_t)m.attn_ar_ov >= b.lane1_w0);
+            CHECK((int32_t)m.attn_ar_ov <= b.lane1_w1);
+        }
         for (rad_buf cb : { m.layers[0].hca.w.kv_tmp, m.layers[0].hca.w.k_raw,
                             m.layers[0].hca.w.comp_kg, m.layers[0].hca.w.stage })
             CHECK(std::find(b.concurrent.begin(), b.concurrent.end(), cb) != b.concurrent.end());

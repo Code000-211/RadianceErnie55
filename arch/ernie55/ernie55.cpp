@@ -320,14 +320,45 @@ static int block_wires(RadBuilder* b, Model& m) {
                                      { part_r, ErnieDsa::kMaxSel });
             m.dw.len_part   = decl_b(b, nm.f("dsa.len_part"), RAD_I32, { part_r });
         }
+        const bool hsp_proj = ErnieHca::split_proj_ok(g, m.hca_cfg);
+        const int64_t h_P_sp = hsp_proj ? ErnieHca::split_part_rows(T, g.world) : 0;
+        const int64_t h_T_cq = hsp_proj ? std::max<int64_t>(T, h_P_sp * g.world) : T;
+        m.hw.kv_tmp = decl_b(b, nm.f("hca.kv_tmp"), RAD_BF16, { T, ErnieHca::kHeadDim });
+        m.hw.k_raw  = decl_b(b, nm.f("hca.k_raw"), RAD_BF16, { h_T_cq, ErnieHca::kHeadDim });
+        if (m.hca_cfg.ratio > 0) {
+            const int64_t mw_b = T / m.hca_cfg.ratio + g.max_seqs;
+            m.hw.comp_kg = decl_b(b, nm.f("hca.comp_kg"), RAD_BF16, { h_T_cq, 2 * ErnieHca::kHeadDim });
+            m.hw.stage   = decl_b(b, nm.f("hca.stage"), RAD_BF16,
+                                  { mw_b * m.hca_cfg.ratio, 2 * ErnieHca::kHeadDim });
+            m.hw.page    = decl_b(b, nm.f("hca.page"), RAD_I32, { mw_b });
+            m.hw.bpos    = decl_b(b, nm.f("hca.bpos"), RAD_I32, { mw_b });
+            m.hw.nc      = decl_b(b, nm.f("hca.nc"), RAD_I32, { g.max_seqs });
+            if (!m.hw.comp_kg || !m.hw.stage || !m.hw.page || !m.hw.bpos || !m.hw.nc)
+                return RAD_E_INVAL;
+        }
+        const int64_t sn = ErnieMoe::shard_span(g, nullptr);
+        const int64_t sff_w = sn ? sn : ErnieFfnShape::kSharedFF;
+        const int64_t moe_slots = ErnieMoe::pass_rows(g, m.moe_cfg) * ErnieFfnShape::kTopK;
+        m.mw.sgu  = decl_b(b, nm.f("ernie_moe.shared_gate_up"), RAD_BF16, { T, 2 * sff_w });
+        m.mw.sout = decl_b(b, nm.f("ernie_moe.shared_out"), RAD_BF16, { T, ErnieFfnShape::kEmbd });
+        m.mw.sff_x_name = nm.f("ernie_moe.shared_ff");
+        RAD_ARCH_TRY(m.mw.sff.declare_trunk(b, nm, g, "ernie_moe.shared_ff", sff_w));
+        const bool skip_sff_x = skip_bf16 && !m.moe_cfg.calib_sff && !g.w_bf16 &&
+                                m.mw.sff.q8_fed && m.mw.sff.q8_rot &&
+                                rad_op_declared(b, "gated_had_quant_i8g") != 0;
+        m.mw.sff.x = skip_sff_x ? 0 : decl_b(b, nm.f("ernie_moe.shared_ff"), RAD_BF16, { T, sff_w });
+        if (!skip_sff_x && !m.mw.sff.x) return RAD_E_INVAL;
+        m.mw.sff_x_slot = std::make_shared<rad_buf>(m.mw.sff.x);
         m.mw.lat.x    = decl_b(b, nm.f("ernie_moe.latent"), RAD_BF16,
                                { T, ErnieFfnShape::kLatent });
         m.mw.moe.ecnt = decl_b(b, nm.f("ernie_moe.ecnt"), RAD_I32, { m.moe_cfg.n_expert },
                                RAD_BUF_PERSIST);
+        m.mw.moe.edn  = decl_b(b, nm.f("ernie_moe.edn"), RAD_BF16,
+                               { moe_slots, ErnieFfnShape::kLatent });
         if (((hsp.heads || halias) && !m.hw.part) || ((dsp.heads || dalias) && !m.dw.part) ||
-            !m.dw.slots || !m.dw.length ||
+            !m.hw.kv_tmp || !m.hw.k_raw || !m.dw.slots || !m.dw.length ||
             (g.world > 1 && (!m.dw.slots_part || !m.dw.len_part)) ||
-            !m.mw.lat.x || !m.mw.moe.ecnt)
+            !m.mw.sgu || !m.mw.sout || !m.mw.lat.x || !m.mw.moe.ecnt || !m.mw.moe.edn)
             return RAD_E_INVAL;
         return RAD_OK;
     }
@@ -547,6 +578,13 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, int l) {
             hw.in = m.act;
             hw.out = m.y;
             hw.part = m.hw.part;
+            hw.kv_tmp = m.hw.kv_tmp;
+            hw.k_raw = m.hw.k_raw;
+            hw.comp_kg = m.hw.comp_kg;
+            hw.stage = m.hw.stage;
+            hw.page = m.hw.page;
+            hw.bpos = m.hw.bpos;
+            hw.nc = m.hw.nc;
             RAD_ARCH_TRY(ErnieHca::declare_wire(b, nm, g, hcfg, &hw, pfx,
                                                 /*skip_dead_x=*/skip_bf16));
         }
@@ -588,7 +626,13 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, int l) {
             mw = ErnieMoe::Wire{};
             mw.in = m.act;
             mw.out = m.y;
+            mw.sgu = m.mw.sgu;
+            mw.sout = m.mw.sout;
+            mw.sff = m.mw.sff;
+            mw.sff_x_name = m.mw.sff_x_name;
+            mw.sff_x_slot = m.mw.sff_x_slot;
             mw.lat.x = m.mw.lat.x;
+            mw.moe.edn = m.mw.moe.edn;
             RAD_ARCH_TRY(ErnieMoe::declare_wire(b, nm, g, m.moe_cfg, &mw, pfx, m.mw.moe.ecnt,
                                                 /*skip_dead_x=*/skip_bf16,
                                                 /*allow_skip_sff_x=*/skip_bf16));
@@ -1230,10 +1274,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (ErnieHca::split_of(g).out) {
         m.attn_ar = GlmTp::reduce(b, g, m.y, g.wire_exact);
         if (!m.attn_ar) return RAD_E_INVAL;
-        if (m.pipe_on) {
-            m.attn_ar_ov = GlmTp::reduce(b, g, m.y, g.wire_exact, 1);
-            if (!m.attn_ar_ov) return RAD_E_INVAL;
-        }
         if ((g.world == 3 || g.world == 4) && rad_op_declared(b, "ar_mhc_post") != 0) {
             const int64_t ar_cap = g.world == 4 ? 64 : 32;
             const int64_t fuse_max = g.max_tok < ar_cap ? g.max_tok : ar_cap;
@@ -1272,35 +1312,57 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         : copy(b, g, m.x, m.h0);
     if (!m.expand) return RAD_E_INVAL;
     if (m.pipe_on) {
-        RAD_ARCH_TRY(rad_buf_concurrent(b, m.h0));
-        RAD_ARCH_TRY(rad_buf_concurrent(b, m.h1));
-        RAD_ARCH_TRY(rad_buf_concurrent(b, m.x));
+        /* Buffers touched on lane 1 inside rad_lane1_window_begin..end:
+         * - When attn_world == world, step_pipelined only issues collectives (m.y, m.mw.moe.edn,
+         *   and *_part when vha_sharded / split_proj) on lane 1, keeping per-layer lane-0
+         *   transients (moe.egu, moe.eff.*, sgu, sff.*, lat.*, ln.*, act.*) packable!
+         * - When attn_world < world, pipe_issue also runs mhc/ffn_tail on lane 1. */
         RAD_ARCH_TRY(rad_buf_concurrent(b, m.y));
-        RAD_ARCH_TRY(rad_buf_concurrent(b, m.post));
-        RAD_ARCH_TRY(rad_buf_concurrent(b, m.comb));
+        if (m.mw.moe.edn) RAD_ARCH_TRY(rad_buf_concurrent(b, m.mw.moe.edn));
         if (m.act.x)    RAD_ARCH_TRY(rad_buf_concurrent(b, m.act.x));
         if (m.act.cq()) RAD_ARCH_TRY(rad_buf_concurrent(b, m.act.cq()));
         if (m.act.cs()) RAD_ARCH_TRY(rad_buf_concurrent(b, m.act.cs()));
-        for (rad_buf v : { m.mw.logits, m.mw.router_y, m.mw.sgu,
-                           m.mw.sff.x, m.mw.sff_x_slot ? *m.mw.sff_x_slot : (rad_buf)0,
-                           m.mw.sff.q, m.mw.sff.s, m.mw.sff.q8, m.mw.sff.s8,
-                           m.mw.sout,
-                           m.mw.lat.x, m.mw.lat.q, m.mw.lat.s, m.mw.lat.q8, m.mw.lat.s8,
-                           m.mw.ln.x, m.mw.ln.q, m.mw.ln.s, m.mw.ln.q8, m.mw.ln.s8,
-                           m.mw.moe.ids, m.mw.moe.ew, m.mw.moe.sorted, m.mw.moe.eoff,
-                           m.mw.moe.egu, m.mw.moe.eff.x, m.mw.moe.eff.q, m.mw.moe.eff.s,
-                           m.mw.moe.eff.q8, m.mw.moe.eff.s8, m.mw.moe.edn,
-                           m.mw.ids_part, m.mw.ew_part, m.mw.lat_q_part, m.mw.lat_s_part })
-            if (v) RAD_ARCH_TRY(rad_buf_concurrent(b, v));
         if (m.hw.part) RAD_ARCH_TRY(rad_buf_concurrent(b, m.hw.part));
-        if (m.hw.cq_q_part) {
-            for (rad_buf v : { m.hw.cq_q_part, m.hw.cq_s_part, m.hw.c_q.cq(), m.hw.c_q.cs(),
-                               m.hw.k_raw_part, m.hw.k_raw, m.hw.comp_kg_part, m.hw.comp_kg })
+        if (m.dw.part) RAD_ARCH_TRY(rad_buf_concurrent(b, m.dw.part));
+        for (rad_buf v : { m.mw.sgu, m.mw.sff.x,
+                           m.mw.sff_x_slot ? *m.mw.sff_x_slot : (rad_buf)0,
+                           m.mw.sff.q, m.mw.sff.s, m.mw.sff.q8, m.mw.sff.s8, m.mw.sout,
+                           m.dw.slots_part, m.dw.len_part, m.dw.slots, m.dw.length })
+            if (v) RAD_ARCH_TRY(rad_buf_concurrent(b, v));
+        const char* sp_env = std::getenv("RADIANCE_ERNIE_SPLIT_PROJ");
+        const bool split_proj_env = sp_env && std::atoi(sp_env) != 0;
+        if (split_proj_env || g.attn_world < g.world) {
+            for (rad_buf v : { m.mw.ids_part, m.mw.ew_part, m.mw.lat_q_part, m.mw.lat_s_part,
+                               m.mw.moe.ids, m.mw.moe.ew, m.mw.lat.cq(), m.mw.lat.cs() })
+                if (v) RAD_ARCH_TRY(rad_buf_concurrent(b, v));
+            if (m.hw.cq_q_part) {
+                for (rad_buf v : { m.hw.cq_q_part, m.hw.cq_s_part, m.hw.c_q.cq(), m.hw.c_q.cs(),
+                                   m.hw.k_raw_part, m.hw.k_raw, m.hw.comp_kg_part, m.hw.comp_kg })
+                    if (v) RAD_ARCH_TRY(rad_buf_concurrent(b, v));
+            }
+        }
+        if (g.attn_world < g.world) {
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.h0));
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.h1));
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.x));
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.post));
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.comb));
+            for (rad_buf v : { m.mw.logits, m.mw.router_y, m.mw.sgu,
+                               m.mw.sff.x, m.mw.sff_x_slot ? *m.mw.sff_x_slot : (rad_buf)0,
+                               m.mw.sff.q, m.mw.sff.s, m.mw.sff.q8, m.mw.sff.s8,
+                               m.mw.sout,
+                               m.mw.lat.x, m.mw.lat.q, m.mw.lat.s, m.mw.lat.q8, m.mw.lat.s8,
+                               m.mw.ln.x, m.mw.ln.q, m.mw.ln.s, m.mw.ln.q8, m.mw.ln.s8,
+                               m.mw.moe.sorted, m.mw.moe.eoff,
+                               m.mw.moe.egu, m.mw.moe.eff.x, m.mw.moe.eff.q, m.mw.moe.eff.s,
+                               m.mw.moe.eff.q8, m.mw.moe.eff.s8 })
                 if (v) RAD_ARCH_TRY(rad_buf_concurrent(b, v));
         }
-        for (rad_buf v : { m.dw.part, m.dw.slots_part, m.dw.len_part, m.dw.slots, m.dw.length })
-            if (v) RAD_ARCH_TRY(rad_buf_concurrent(b, v));
         RAD_ARCH_TRY(rad_lane1_window_begin(b));
+        if (ErnieHca::split_of(g).out) {
+            m.attn_ar_ov = GlmTp::reduce(b, g, m.y, g.wire_exact, 1);
+            if (!m.attn_ar_ov) return RAD_E_INVAL;
+        }
     }
     for (int l = 0; l < kLayers; ++l) RAD_ARCH_TRY(layer(b, m, m.layers[l], l));
     if (m.pipe_on) RAD_ARCH_TRY(rad_lane1_window_end(b));

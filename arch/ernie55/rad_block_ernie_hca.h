@@ -241,16 +241,16 @@ struct ErnieHca {
         }();
         w->q = decl_b(b, nm.f("%s.q", pfx), RAD_BF16, { T, qdim });
         w->q_raw = inplace_q ? w->q : decl_b(b, nm.f("%s.q_raw", pfx), RAD_BF16, { T, qdim });
-        w->kv_tmp = decl_b(b, nm.f("%s.kv_tmp", pfx), RAD_BF16, { T, kHeadDim });
-        w->k_raw = decl_b(b, nm.f("%s.k_raw", pfx), RAD_BF16, { T_cq, kHeadDim });
+        if (!w->kv_tmp) w->kv_tmp = decl_b(b, nm.f("%s.kv_tmp", pfx), RAD_BF16, { T, kHeadDim });
+        if (!w->k_raw)  w->k_raw  = decl_b(b, nm.f("%s.k_raw", pfx), RAD_BF16, { T_cq, kHeadDim });
 
         if (cfg.ratio > 0) {
             const int64_t mw = T / cfg.ratio + g.max_seqs;
-            w->comp_kg = decl_b(b, nm.f("%s.comp_kg", pfx), RAD_BF16, { T_cq, 2 * kHeadDim });
-            w->stage = decl_b(b, nm.f("%s.stage", pfx), RAD_BF16, { mw * cfg.ratio, 2 * kHeadDim });
-            w->page = decl_b(b, nm.f("%s.page", pfx), RAD_I32, { mw });
-            w->bpos = decl_b(b, nm.f("%s.bpos", pfx), RAD_I32, { mw });
-            w->nc = decl_b(b, nm.f("%s.nc", pfx), RAD_I32, { g.max_seqs });
+            if (!w->comp_kg) w->comp_kg = decl_b(b, nm.f("%s.comp_kg", pfx), RAD_BF16, { T_cq, 2 * kHeadDim });
+            if (!w->stage)   w->stage   = decl_b(b, nm.f("%s.stage", pfx), RAD_BF16, { mw * cfg.ratio, 2 * kHeadDim });
+            if (!w->page)    w->page    = decl_b(b, nm.f("%s.page", pfx), RAD_I32, { mw });
+            if (!w->bpos)    w->bpos    = decl_b(b, nm.f("%s.bpos", pfx), RAD_I32, { mw });
+            if (!w->nc)      w->nc      = decl_b(b, nm.f("%s.nc", pfx), RAD_I32, { g.max_seqs });
             if (!w->comp_kg || !w->stage || !w->page || !w->bpos || !w->nc) return RAD_E_INVAL;
         }
         if (sp_proj) {
@@ -1122,9 +1122,12 @@ struct ErnieHca {
         for (rad_buf v : { w.kv_tmp, w.k_raw, w.comp_kg, w.stage, w.page, w.bpos, w.nc })
             if (v) RAD_ARCH_TRY(rad_buf_concurrent(b, v));
         if (ar_overlap > 0) {
-            for (rad_buf v : { w.cq_q_part, w.cq_s_part, w.c_q.cq(), w.c_q.cs(),
-                               w.k_raw_part, w.comp_kg_part, w.part })
-                if (v) RAD_ARCH_TRY(rad_buf_concurrent(b, v));
+            if (w.part) RAD_ARCH_TRY(rad_buf_concurrent(b, w.part));
+            if (split_proj) {
+                for (rad_buf v : { w.cq_q_part, w.cq_s_part, w.c_q.cq(), w.c_q.cs(),
+                                   w.k_raw_part, w.comp_kg_part })
+                    if (v) RAD_ARCH_TRY(rad_buf_concurrent(b, v));
+            }
         }
 
         caches = *out_caches;

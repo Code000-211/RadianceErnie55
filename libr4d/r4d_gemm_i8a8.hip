@@ -943,7 +943,8 @@ static int gemm_i8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
              else if (knt == 3u) R4D_I8K(kw_, sb_, 3u);                                        \
              else                R4D_I8K(kw_, sb_, 4u); } while (0)
 #define R4D_I8K_KW(sb_)                                                                        \
-        do { if (ngrp >= 4u)      R4D_I8K_NT(4u, sb_);                                         \
+        do { if (M <= 16 && N <= 2048 && ngrp >= 8u) R4D_I8K(8u, sb_, 1u);                     \
+             else if (ngrp >= 4u) R4D_I8K_NT(4u, sb_);                                         \
              else if (ngrp >= 2u) R4D_I8K_NT(2u, sb_);                                         \
              else                 R4D_I8K_NT(1u, sb_); } while (0)
         if (wide) R4D_I8K_KW(256u); else R4D_I8K_KW(128u);

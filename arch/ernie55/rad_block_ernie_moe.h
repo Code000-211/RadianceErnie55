@@ -464,8 +464,11 @@ struct ErnieMoe {
                               rad_op_declared(b, "router_ernie_topk") != 0;
         w->logits = skip_log ? 0 : decl_b(b, nm.f("%s.logits", pfx), RAD_F32, { T, 2 * S::kExperts });
         w->router_y = decl_b(b, nm.f("%s.router_y", pfx), RAD_BF16, { T, 2 * S::kExperts });
-        w->sgu = decl_b(b, nm.f("%s.shared_gate_up", pfx), RAD_BF16, { T, 2 * sff_w });
-        w->sout = decl_b(b, nm.f("%s.shared_out", pfx), RAD_BF16, { T, S::kEmbd });
+        const bool shared_sarm = (w->sgu != 0 && w->sout != 0);
+        if (!shared_sarm) {
+            w->sgu = decl_b(b, nm.f("%s.shared_gate_up", pfx), RAD_BF16, { T, 2 * sff_w });
+            w->sout = decl_b(b, nm.f("%s.shared_out", pfx), RAD_BF16, { T, S::kEmbd });
+        }
         if (!w->lat.x) w->lat.x = decl_b(b, nm.f("%s.latent", pfx), RAD_BF16, { T, S::kLatent });
         w->ln.x = decl_b(b, nm.f("%s.latent_norm", pfx), RAD_BF16, { T, S::kLatent });
         if ((!skip_log && !w->logits) || !w->router_y || !w->sgu || !w->sout || !w->lat.x ||
@@ -481,19 +484,22 @@ struct ErnieMoe {
         };
         std::snprintf(stem, sizeof stem, "%s.latent", pfx);
         RAD_ARCH_TRY(decl_exp_act(w->lat, stem, S::kLatent, T_sp));
-        std::snprintf(stem, sizeof stem, "%s.shared_ff", pfx);
-        w->sff_x_name = nm.f("%s", stem);
-        RAD_ARCH_TRY(w->sff.declare_trunk(b, nm, g, stem, sff_w));
-        const bool skip_sff_x = allow_skip_sff_x && !c.calib_sff && !g.w_bf16 &&
-                                w->sff.q8_fed && w->sff.q8_rot &&
-                                rad_op_declared(b, "gated_had_quant_i8g") != 0;
-        w->sff.x = skip_sff_x ? 0 : decl_b(b, nm.f("%s.shared_ff", pfx), RAD_BF16, { T, sff_w });
-        if (!skip_sff_x && !w->sff.x) return RAD_E_INVAL;
-        w->sff_x_slot = std::make_shared<rad_buf>(w->sff.x);
+        if (!shared_sarm) {
+            std::snprintf(stem, sizeof stem, "%s.shared_ff", pfx);
+            w->sff_x_name = nm.f("%s", stem);
+            RAD_ARCH_TRY(w->sff.declare_trunk(b, nm, g, stem, sff_w));
+            const bool skip_sff_x = allow_skip_sff_x && !c.calib_sff && !g.w_bf16 &&
+                                    w->sff.q8_fed && w->sff.q8_rot &&
+                                    rad_op_declared(b, "gated_had_quant_i8g") != 0;
+            w->sff.x = skip_sff_x ? 0 : decl_b(b, nm.f("%s.shared_ff", pfx), RAD_BF16, { T, sff_w });
+            if (!skip_sff_x && !w->sff.x) return RAD_E_INVAL;
+            w->sff_x_slot = std::make_shared<rad_buf>(w->sff.x);
+        }
         std::snprintf(stem, sizeof stem, "%s.latent_norm", pfx);
         RAD_ARCH_TRY(w->ln.declare_trunk(b, nm, g, stem, S::kLatent));
 
         const int64_t fe = exp_ff(c);
+        const rad_buf shared_edn = w->moe.edn;
         MoeQ::Wire& m = w->moe;
         m = MoeQ::Wire{};
         m.ids = decl_b(b, nm.f("%s.ids", pfx), RAD_I32, { T_sp, S::kTopK });
@@ -503,7 +509,7 @@ struct ErnieMoe {
                              : decl_b(b, nm.f("%s.ecnt", pfx), RAD_I32, { ne }, RAD_BUF_PERSIST);
         m.sorted = decl_b(b, nm.f("%s.sorted", pfx), RAD_I32, { slots });
         m.egu = decl_b(b, nm.f("%s.egu", pfx), RAD_BF16, { slots, 2 * fe });
-        m.edn = decl_b(b, nm.f("%s.edn", pfx), RAD_BF16, { slots, S::kLatent });
+        m.edn = shared_edn ? shared_edn : decl_b(b, nm.f("%s.edn", pfx), RAD_BF16, { slots, S::kLatent });
         std::snprintf(stem, sizeof stem, "%s.eff", pfx);
         RAD_ARCH_TRY(decl_exp_act(m.eff, stem, fe, slots));
         const bool skip_eff_x = skip_dead_x && !g.w_bf16 && m.eff.q8_fed && m.eff.q8_rot &&
@@ -1005,10 +1011,15 @@ struct ErnieMoe {
         shared_side_ok = shared.writes_own_only() && !cfg.calib_sff;
         if (shared_side_ok || ar_overlap > 0) RAD_ARCH_TRY(shared.mark_concurrent(b, w.sout));
         if (ar_overlap > 0) {
-            for (rad_buf v : { w.ids_part, w.ew_part, w.lat_q_part, w.lat_s_part,
-                               w.moe.ids, w.moe.ew, w.lat.cq(), w.lat.cs(), w.lat.x,
-                               w.ln.x, w.ln.cq(), w.ln.cs() })
-                if (v) RAD_ARCH_TRY(rad_buf_concurrent(b, v));
+            if (w.moe.edn) RAD_ARCH_TRY(rad_buf_concurrent(b, w.moe.edn));
+            if (split_proj) {
+                for (rad_buf v : { w.ids_part, w.ew_part, w.lat_q_part, w.lat_s_part,
+                                   w.moe.ids, w.moe.ew, w.lat.cq(), w.lat.cs(), w.lat.x })
+                    if (v) RAD_ARCH_TRY(rad_buf_concurrent(b, v));
+            } else if (g.attn_world < g.world) {
+                for (rad_buf v : { w.lat.x, w.ln.x, w.ln.cq(), w.ln.cs() })
+                    if (v) RAD_ARCH_TRY(rad_buf_concurrent(b, v));
+            }
         }
 
         /* Cross-layer expert prefetch view (`xp`) over ERNIE's dual router [gate | gate_1] in

@@ -1070,7 +1070,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
                        (1ull << 32) &&
                    (unsigned long long)Ms * (unsigned long long)as_ld < (1ull << 32) &&
                    a->scratch_bytes >= r4d_moe_blockmap_bytes(capp);
-        const uint32_t auto_pt = (auto_pack_tiles && K >= 1024 && T >= n_expert * 128) ? 12u : kPackTiles;
+        const uint32_t auto_pt = (auto_pack_tiles && K >= 1024 && T >= n_expert * 128) ? 10u : kPackTiles;
         g.pack_tiles = (pin == kPackTiles) ? kPackTiles
                                            : (env_pack_tiles ? (uint32_t)env_pack_tiles : auto_pt);
         int rc;

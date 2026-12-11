@@ -16,7 +16,7 @@ constexpr uint32_t kPWaves = kPWW * kPWA;
 constexpr uint32_t kPFK = 64;
 static_assert(kPBN == kBlock, "a block's weight rows are one scale row");
 // Activation bands per raster group of the prefill tile; see the kernel's grouping.
-constexpr uint32_t kGroupM = 8;
+constexpr uint32_t kGroupM = 4;
 /* The LDS the body's activation staging holds, which a `begin` hook may borrow. */
 constexpr uint32_t kPrefillLds = 2u * kPBM * (kPFK + 8u);
 

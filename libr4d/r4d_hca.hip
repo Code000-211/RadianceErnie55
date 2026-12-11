@@ -2179,7 +2179,7 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
                          : emit_dir_h(R4dUnchained{}, std::false_type{});
         }
         if (a && a->scratch) {
-            int sk = std::min(4, std::max(2, 16 / nrg));
+            int sk = std::min(8, std::max(2, 16 / nrg));
             const int sk_cap = (int)(slots / (M * heads));
             if (sk > sk_cap) sk = sk_cap;
             if (sk >= 2) {

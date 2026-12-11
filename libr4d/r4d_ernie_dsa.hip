@@ -776,7 +776,7 @@ constexpr int kMlaPart         = kMlaD + 2;
 constexpr int kMlaSplitMaxRows = 32;
 
 static inline int mla_sparse_splits(long heads) {
-    return (int)std::min(16l, (256 + heads - 1) / heads);
+    return (int)std::min(16l, (512 + heads - 1) / heads);
 }
 
 struct MlaSparseMeta {
@@ -1022,7 +1022,7 @@ struct MlaSparseSrc {
  * XOR-swizzles s_vt for zero-conflict ds_read_b128 V reads, prefetches raw uint2 i8 chunks,
  * and packs i8 V values directly to f16 with v_cvt_pkrtz_f16_f32. */
 template <typename K, int HEADS, int ROPE, int SINK, bool I8_KV>
-__global__ __launch_bounds__((HEADS / 16) * 256) R4D_WAVES(I8_KV ? 8 : 6) void mla_attn_sparse_wmma_w8(
+__global__ __launch_bounds__((HEADS / 16) * 256) R4D_WAVES(8) void mla_attn_sparse_wmma_w8(
     typename MlaSparseSrc<K>::Meta M) {
     static_assert(HEADS == 16 || HEADS == 32, "HEADS 16 (TP4) or 32 (TP2)");
     static_assert(ROPE == 0 || ROPE == 64, "rope 0 or 64");
@@ -1857,7 +1857,7 @@ extern "C" int r4d_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
     const bool kv_ok = i8_kv
         ? r4d_lmqa::aligned4_b(kv->data, (long)kv->stride[0], (long)kv->stride[2])
         : r4d_lmqa::aligned16(kv->data, (long)kv->stride[0], (long)kv->stride[2]);
-    if (M >= r4d_lmqa::kMinRows && r4d_lmqa::heads_ok(heads) &&
+    if (M >= 32 && r4d_lmqa::heads_ok(heads) &&
         (long)kv->shape[0] * bs <= INT_MAX &&
         r4d_lmqa::aligned16(q->data, q_r, q_h) && r4d_lmqa::aligned16(out->data, o_r, o_h) &&
         kv_ok && (!has_rope || r4d_lmqa::aligned16(qr->data, qr_r, qr_h))) {
