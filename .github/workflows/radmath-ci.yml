@@ -36,14 +36,13 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
 
       - name: Install Python dependencies
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install z3-solver lightgbm numpy pyyaml
 
-      - name: Run radmath.libr4d_audit (17/17 proofs) & R9700 config prior audit
+      - name: Run radmath.libr4d_audit (23/23 proofs) & R9700 config prior audit
         run: |
           bash radiance/scripts/ci/run_radmath_ci.sh \
             --stage 1 \
@@ -51,6 +50,30 @@ jobs:
             --suite-dir "${{ github.workspace }}/radiance-rdna4-isa-suite" \
             --python "$(which python3)" \
             --out-dir /tmp/radmath-ci-stage1
+
+      - name: Publish Stage 1 GitHub Step Summary & PR metadata
+        if: always()
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          mkdir -p /tmp/radmath-ci-stage1
+          if [[ -n "${PR_NUMBER}" ]]; then
+            printf '%s\n' "${PR_NUMBER}" > /tmp/radmath-ci-stage1/pr-number.txt
+          fi
+          if [[ -f /tmp/radmath-ci-stage1/stage1_summary.md ]]; then
+            cat /tmp/radmath-ci-stage1/stage1_summary.md >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Upload Stage 1 summary artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: radmath-stage1-summary
+          path: |
+            /tmp/radmath-ci-stage1/stage1_summary.md
+            /tmp/radmath-ci-stage1/pr-number.txt
+          if-no-files-found: ignore
 
   radisa-gfx12-isa-gate:
     name: radisa GFX1201 CPU ISA Gate & LightGBM SoL
@@ -72,6 +95,7 @@ jobs:
           fetch-depth: 1
 
       - name: Set up Python venv (z3, lightgbm, numpy, pyyaml)
+        shell: bash
         run: |
           apt-get update -qq
           apt-get install -y -qq python3-venv python3-pip git >/dev/null
@@ -80,6 +104,7 @@ jobs:
           /tmp/radmath-venv/bin/pip install --quiet z3-solver lightgbm numpy pyyaml
 
       - name: Compile changed .hip units to GFX1201 ASM & run radisa + LightGBM SoL gate
+        shell: bash
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
@@ -105,6 +130,30 @@ jobs:
             --base-ref "${BASE_REF}" \
             --out-dir /tmp/radmath-ci-stage2 \
             "${EXTRA_FLAGS[@]}"
+
+      - name: Publish Stage 2 GitHub Step Summary & PR metadata
+        if: always()
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          mkdir -p /tmp/radmath-ci-stage2
+          if [[ -n "${PR_NUMBER}" ]]; then
+            printf '%s\n' "${PR_NUMBER}" > /tmp/radmath-ci-stage2/pr-number.txt
+          fi
+          if [[ -f /tmp/radmath-ci-stage2/stage2_summary.md ]]; then
+            cat /tmp/radmath-ci-stage2/stage2_summary.md >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Upload Stage 2 summary artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: radmath-stage2-summary
+          path: |
+            /tmp/radmath-ci-stage2/stage2_summary.md
+            /tmp/radmath-ci-stage2/pr-number.txt
+          if-no-files-found: ignore
 
       - name: Upload radisa ISA JSON report
         if: always()
@@ -133,4 +182,29 @@ jobs:
           bash scripts/ci/run_radmath_ci.sh \
             --stage 3 \
             --radiance-dir "${{ github.workspace }}" \
-            --build-dir "${{ github.workspace }}/build-cpu-ci"
+            --build-dir "${{ github.workspace }}/build-cpu-ci" \
+            --out-dir /tmp/radmath-ci-stage3
+
+      - name: Publish Stage 3 GitHub Step Summary & PR metadata
+        if: always()
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          mkdir -p /tmp/radmath-ci-stage3
+          if [[ -n "${PR_NUMBER}" ]]; then
+            printf '%s\n' "${PR_NUMBER}" > /tmp/radmath-ci-stage3/pr-number.txt
+          fi
+          if [[ -f /tmp/radmath-ci-stage3/stage3_summary.md ]]; then
+            cat /tmp/radmath-ci-stage3/stage3_summary.md >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Upload Stage 3 summary artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: radmath-stage3-summary
+          path: |
+            /tmp/radmath-ci-stage3/stage3_summary.md
+            /tmp/radmath-ci-stage3/pr-number.txt
+          if-no-files-found: ignore
