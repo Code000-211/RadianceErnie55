@@ -98,6 +98,88 @@ build_gfx1201/bin/radiance --config configs/ernie55_2x_r9700_c1_200k.yaml
 
 ---
 
+## Native Shared-KV Test-Time Compute (TTC)
+
+**RadianceErnie55** includes an in-process C++ **Shared-KV parallel Test-Time Compute (TTC)** engine in `core/server/` (strictly opt-in and off by default). Instead of prefilling a prompt `N` times, the server prefills the prompt **once** and forks up to `N` parallel decode branches that share prefix KV pages in VRAM.
+
+```mermaid
+flowchart TD
+    Req["Chat Request (/v1/chat/completions)"] --> Gate{"Bypass (non-chat, N<=1)?"}
+    Gate -- Yes --> Single["Run standard N=1 decode"]
+    Gate -- No --> Elastic["Elastic N Admission (max-ttc-seqs & KV headroom)"]
+    Elastic --> Prefill["1x Shared Prompt Prefill"]
+    Prefill --> Cast{"ttc-cast-routes set?"}
+    Cast -- "No match" --> SingleCont["Continue branch 0 only (N=1)"]
+    Cast -- "Match / unset" --> Fork["Fork N Parallel Decode Branches (shared KV)"]
+    Fork --> RouteMode{"Resolved Mode (auto / math / general / patch / refine)"}
+    RouteMode -- Math --> Maj{"Strict majority >= N/2 + 1?"}
+    Maj -- Yes --> Cancel["Early-cancel running siblings (math_majority)"]
+    Maj -- "Exact tie" --> Tie["Spawn +1 Shared-KV Tie-Break Branch"]
+    Maj -- Split --> JudgeM["1-shot Math Judge"]
+    RouteMode -- "Patch / Refine" --> ToolChk{"Tool calls emitted?"}
+    ToolChk -- Yes --> JudgeG["Downgrade to General Critic Judge (preserves tool_calls)"]
+    ToolChk -- No --> Agree{"All valid drafts agree?"}
+    Agree -- Yes --> Fast["Ship Complete Draft (agree_fast, 0 extra calls)"]
+    Agree -- "No (Patch)" --> CriticPatch["Critic Winner + Bounded Search/Replace Patcher"]
+    Agree -- "No (Refine)" --> Synth["1-shot Union Synthesizer (meta-leak & context-guarded)"]
+    RouteMode -- General --> JudgeG
+```
+
+### Key Features
+
+- **1× Shared Prompt Prefill & Elastic Concurrency (`--ttc-elastic`, `--max-ttc-seqs`):** Branch `0` prefills the prompt once; sibling branches share the prefix KV pages. Elastic gating scales `N` down dynamically under live scheduler load or tight KV headroom (`<= 2` below 30% free KV, `1` below 15%), while `--max-ttc-seqs` raises lightweight decode slots without inflating `max-num-seqs` buffers.
+- **Adaptive CAST-Route Gating (`--ttc-cast-routes`):** When paired with a CAST v3 control vector (`core/cvec.cpp`), branch `0` latches the prompt's CAST route during prefill and forks parallel branches only when the route is listed in `--ttc-cast-routes` (e.g. `deep_reasoning,code_tech,code_review`).
+- **Per-Route Mode Resolution (`--ttc-route-mode` / `cast.ttc_route_mode`):** In `auto` mode, `math*` prompts run `math`, `code_review`/`critical_review` run `refine`, `code_tech`/`professional_writing`/`source_grounded`/non-math `deep_reasoning` run `patch`, and others run `general`. Per-route overrides can be set in `--ttc-route-mode` or in the control vector JSON under `cast.ttc_route_mode`.
+- **Math Majority Early Cancel & +1 Tie-Break Branch:** Normalized `\boxed{...}` / `\fbox{...}` / `FINAL ANSWER:` answers are checked incrementally; strict majorities (`>= N/2 + 1`) cancel remaining sibling branches immediately when `--ttc-early-cancel` is enabled, freeing KV slots. Even-`N` exact 2-way ties spawn a single shared-KV `+1` tie-breaker branch before invoking a fallback judge.
+- **Disagreement-Gated Pick+Patch & 1-Shot Refine:** Agreeing valid drafts bypass extra calls via the agreement fast-path. When branches diverge:
+  - **`patch` (Pick+Patch):** Runs a grammar-constrained critic (`WINNER: k`) and applies a bounded `<<<SEARCH ... === ... >>>REPLACE` patch (`--ttc-patch-max-hunks`, `--ttc-patch-max-delta`), checking code fence/delimiter balance and rejecting meta-chatter, falling back safely to the unpatched winner on rejection.
+  - **`refine`:** Synthesizes a clean unified response from all complete candidates that fit whole in context (dropping to top-2 whole if tight), clamping temperature `<= 0.3` and rejecting meta-references (`Draft 1`, `Candidate #2`, etc.), supporting both blocking and SSE streaming (`refine_streaming`).
+- **Tool-Call Preservation:** Tool-equipped requests participate in parallel branching and preserve `tool_calls` verbatim — if any branch emits a tool call, `patch` and `refine` automatically downgrade to the listwise critic judge (`general_judge`) instead of overwriting structured tool arguments.
+
+### TTC CLI / YAML Configuration & Per-Request Overrides
+
+| Key / CLI flag | Default | Description |
+|---|---|---|
+| `--ttc-default-mode` | `off` | `off` \| `auto` \| `math` \| `general` \| `patch` \| `refine` |
+| `--ttc-max-n` | `1` | Parallel branch ceiling (`1..16`) |
+| `--max-ttc-seqs` | `0` (`2 × max-num-seqs` when active) | Total slot ceiling for shared-KV TTC branches (`0..256`) |
+| `--ttc-elastic` | `true` | Dynamically clamp `N` under scheduler load / free KV |
+| `--ttc-early-cancel` | `true` | Cancel running sibling branches once a strict math majority forms |
+| `--ttc-effort-n` | *(unset)* | Per-`reasoning_effort` map, e.g. `low=1,medium=2,high=4,xhigh=8` |
+| `--ttc-cast-routes` | *(empty = all)* | Comma-separated CAST routes allowed to trigger multi-branch TTC |
+| `--ttc-route-mode` | *(unset)* | Comma-separated per-route TTC modes (`off\|auto\|math\|general\|patch\|refine`) |
+| `--ttc-patch-max-hunks` | `5` | Max search/replace hunks allowed in `patch` mode (`1..20`) |
+| `--ttc-patch-max-delta` | `0.15` | Max relative length delta ratio allowed in `patch` mode (`0.01..0.50`) |
+
+Per-request overrides work via the JSON `"ttc"` object in `/v1/chat/completions` (`{"n":4,"mode":"patch","elastic":true,"early_cancel":true}`) or HTTP headers `X-TTC-N`, `X-TTC-Mode`, `X-TTC-Elastic`, and `X-TTC-Early-Cancel` (precedence: JSON body > HTTP headers > server defaults). Diagnostics headers (`X-TTC-Strategy`, `X-TTC-Effective-N`, `X-TTC-Cancelled`, `X-TTC-Judge-Calls`, `X-TTC-Cast-Route`) and SSE comments (`: ttc-meta ...`) report the execution path.
+
+---
+
+## `0.1 s` Live Kernel Hot-Reload (`R4D_OVERRIDE_UNITS`)
+
+When iterating on individual RDNA4 HIP kernel units without rebuilding all device units or restarting a loaded 121 GiB ERNIE-5.5 server, build an override kernel library containing only the modified unit(s) and hot-swap row hooks at a scheduler step boundary:
+
+```sh
+# 1. Build a single-unit override over your baseline kernel build
+cmake -S . -B build_override -G Ninja \
+  -DRAD_GPU_TARGETS='gfx1201' \
+  -DR4D_OVERRIDE_UNITS=r4d_gemm_iqr \
+  -DR4D_OVERRIDE_BASE=$PWD/build_gfx1201/radiance_home/kernels/libr4d.so
+cmake --build build_override --target libr4d_override
+
+# 2. Launch the server with the override directory first in RADIANCE_HOME
+RADIANCE_HOME=$PWD/build_override/override_home:$PWD/build_gfx1201/radiance_home \
+  build_gfx1201/bin/radiance --config configs/ernie55_2x_r9700_c1_200k.yaml
+
+# 3. Rebuild the edited unit in place and hot-reload in ~0.1 s (no model reload)
+cmake --build build_override --target libr4d_override
+curl -X POST http://127.0.0.1:8000/admin/kernels/reload
+```
+
+> **Note:** Hook swaps require identical row declarations, shapes, and scratch sizes (changes to row declarations or shared headers require rebuilding the full kernel library, e.g. `libr4d` / `libr4d_ernie55` and `libr4d_ernie55_override`). Always replace the override `.so` atomically (linker output / `mv` / `install`, not `cp` in place). See [`docs/PLUGIN.md`](docs/PLUGIN.md) §14 for details.
+
+---
+
 # Upstream Radiance Overview
 
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.

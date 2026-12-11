@@ -1279,7 +1279,8 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
             return RAD_E_INVAL;
         }
     }
-    sc.max_seqs      = cfg_.max_seqs;
+    const int64_t slot_seqs = cfg_.effective_slot_seqs();
+    sc.max_seqs      = slot_seqs;
     sc.max_spec      = cfg_.n_spec;
     /* The real step bound, not the sizing declare's level: the sampler's planes must be the same
      * buffers in every declare of the program (plan_level compares them), and a step can sample
@@ -1299,9 +1300,9 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
     RadBufDecl d{};
     d.dtype    = RAD_I32;
     d.rank     = 1;
-    d.shape[0] = cfg_.max_seqs * (cfg_.n_spec > 0 ? cfg_.n_spec + 1 : 1);
+    d.shape[0] = slot_seqs * (cfg_.n_spec > 0 ? cfg_.n_spec + 1 : 1);
     if (cfg_.max_tok > 0)
-        d.shape[0] = std::min<int64_t>(d.shape[0], std::max<int64_t>(cfg_.max_tok, cfg_.max_seqs));
+        d.shape[0] = std::min<int64_t>(d.shape[0], std::max<int64_t>(cfg_.max_tok, slot_seqs));
     d.kind     = RAD_BUF_PERSIST;
     tok = rad_decl_buffer(b, "sampler.tokens", &d);
     if (!tok) return RAD_E_STATE;
@@ -2206,18 +2207,25 @@ int Engine::step_loop() {
         /* Buffer probe after the trunk step; drafters dump after their own passes. */
         dump_buffers(ranks_[0]->ctx, b->step);
 
-        /* Optional CAST route trace (RADIANCE_CAST_TRACE=1): read back latched routes and scores. */
-        if (cvec_.is_cast() && !cvec_views_.empty() && cvec_views_[0].cast_seq_route &&
-            cvec_views_[0].cast_route_trace) {
+        /* Latched CAST route publication (for TTC --ttc-cast-routes) + optional trace log. */
+        if (cvec_.is_cast() && !cvec_views_.empty() && cvec_views_[0].cast_seq_route) {
             auto routed = cvec_take_cast_route_slots(&cvec_cast_, b->step);
             if (!routed.empty()) {
+                static const bool cast_trace = [] {
+                    const char* e = std::getenv("RADIANCE_CAST_TRACE");
+                    return e && *e && e[0] != '0';
+                }();
                 const int64_t ms = cvec_views_[0].cast_max_slots;
                 std::vector<int32_t> h_routes((size_t)ms, -99);
-                std::vector<float> h_trace((size_t)(ms * 6), 0.0f);
+                std::vector<float> h_trace;
+                bool has_trace = false;
                 const RadStream st0 = ranks_[0]->ctx.stream();
-                if (rad_memcpy_async(h_trace.data(), cvec_views_[0].cast_route_trace,
-                                     ms * 6 * 4, st0) >= 0 &&
-                    rad_memcpy_async(h_routes.data(), cvec_views_[0].cast_seq_route,
+                if (cast_trace && cvec_views_[0].cast_route_trace) {
+                    h_trace.assign((size_t)(ms * 6), 0.0f);
+                    has_trace = rad_memcpy_async(h_trace.data(), cvec_views_[0].cast_route_trace,
+                                                 ms * 6 * 4, st0) >= 0;
+                }
+                if (rad_memcpy_async(h_routes.data(), cvec_views_[0].cast_seq_route,
                                      ms * 4, st0) >= 0 &&
                     rad_stream_sync(st0) >= 0) {
                     for (int32_t sl : routed) {
@@ -2225,12 +2233,24 @@ int Engine::step_loop() {
                         const char* rname = (rt >= 0 && (size_t)rt < cvec_.cast_route_names.size())
                                                 ? cvec_.cast_route_names[(size_t)rt].c_str()
                                                 : (rt == -1 ? "abstained" : "?");
-                        if (sl >= 0 && sl < ms) {
-                            const float* tr = &h_trace[(size_t)sl * 6];
-                            RAD_INFO("cast: latched slot=%d route=%d (%s) step=%d "
-                                     "top1=%.4f top2=%.4f margin=%.4f ood_dist=%.4f abstained=%d",
-                                     (int)sl, (int)rt, rname, b->step, tr[1], tr[2], tr[3], tr[4],
-                                     (int)tr[5]);
+                        for (const auto& pe : plan.e) {
+                            const int32_t pslot = pe.card >= 0 ? pe.card : (pe.slot >= 0 ? pe.slot : 0);
+                            if (pslot == sl && pe.req && pe.req->sink) {
+                                server::sink_cast_route(pe.req->sink, rt, rname);
+                                break;
+                            }
+                        }
+                        if (cast_trace) {
+                            if (has_trace && sl >= 0 && sl < ms) {
+                                const float* tr = &h_trace[(size_t)sl * 6];
+                                RAD_INFO("cast: latched slot=%d route=%d (%s) step=%d "
+                                         "top1=%.4f top2=%.4f margin=%.4f ood_dist=%.4f abstained=%d",
+                                         (int)sl, (int)rt, rname, b->step, tr[1], tr[2], tr[3], tr[4],
+                                         (int)tr[5]);
+                            } else {
+                                RAD_INFO("cast: latched slot=%d route=%d (%s) step=%d",
+                                         (int)sl, (int)rt, rname, b->step);
+                            }
                         }
                     }
                 }
@@ -4373,7 +4393,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         gen_ = std::move(d);
         RAD_TRY(rad_dev_set(ranks_[0]->device));
     } else {
-        RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+        Config sched_cfg = cfg_;
+        sched_cfg.max_seqs = cfg_.effective_slot_seqs();
+        RAD_TRY(sched_.init(ranks_[0]->program, sched_cfg, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
         sched_.set_cvec_cast(&cvec_cast_);
     }
     /* The smallest step the prefill stager overlaps. A chunk held back for other work
@@ -4412,7 +4434,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     ranks_stopping_.store(false, std::memory_order_release);
     step_status_.store(RAD_OK, std::memory_order_release);
     loop_status_.store(RAD_OK, std::memory_order_release);
-    done_.reserve((size_t)cfg_.max_seqs);
+    done_.reserve((size_t)cfg_.effective_slot_seqs());
 
     rank_threads_.clear();
     producers_stopped_.store(false, std::memory_order_release);
