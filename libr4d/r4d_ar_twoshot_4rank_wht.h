@@ -582,12 +582,14 @@ __global__ void twoshot_4rank_wht_kernel(
           dst_pay[cbase + 2 * kWave] = make_uint4(p2.z, p3.x, p3.y, p3.z);
         }
         __builtin_amdgcn_wave_barrier();
+        asm volatile("s_wait_dscnt 0" ::: "memory");
         if (lane < Cfg::kCg / 2) {
           const unsigned int s2 =
               (unsigned int)s_sc[wid][2 * lane] | ((unsigned int)s_sc[wid][2 * lane + 1] << 16);
           dst_sc32[(long)c * (Cfg::kCg / 2) + lane] = s2;
         }
         __builtin_amdgcn_wave_barrier();
+        asm volatile("s_wait_dscnt 0" ::: "memory");
       }
     }
   };
@@ -668,6 +670,7 @@ __global__ void twoshot_4rank_wht_kernel(
         for (int p = 0; p < NPEERS; ++p)
           s_psc32[wid][p][lane] = ((const unsigned int*)peer_sc[peers.rank[p]])[(long)c * 32 + lane];
         __builtin_amdgcn_wave_barrier();
+        asm volatile("s_wait_dscnt 0" ::: "memory");
         auto do_t5 = [&](int t, const unsigned int plo[NPEERS], const unsigned int phi[NPEERS],
                          unsigned short* sc16_out) -> uint2 {
           const int g = c * Cfg::kCg + t * kGpw + gw;
@@ -935,6 +938,7 @@ __global__ void twoshot_4rank_wht_kernel(
             s_psc32[wid][p][lane] = ((const unsigned int*)peer_sc[peers.rank[p]])[(long)c * 8 + lane];
         }
         __builtin_amdgcn_wave_barrier();
+        asm volatile("s_wait_dscnt 0" ::: "memory");
         auto do_t12 = [&](int t, const unsigned int w0[NPEERS], const unsigned int w1[NPEERS],
                           const unsigned int w2[NPEERS], unsigned short* sc16_out) -> uint3 {
           const int g = c * Cfg::kCg + t * kGpw + gw;
@@ -996,6 +1000,7 @@ __global__ void twoshot_4rank_wht_kernel(
       }
 
       __builtin_amdgcn_wave_barrier();
+      asm volatile("s_wait_dscnt 0" ::: "memory");
       if (lane < Cfg::kCg / 2) {
         const unsigned int s2 =
             (unsigned int)s_sc[wid][2 * lane] | ((unsigned int)s_sc[wid][2 * lane + 1] << 16);
@@ -1006,6 +1011,7 @@ __global__ void twoshot_4rank_wht_kernel(
         }
       }
       __builtin_amdgcn_wave_barrier();
+      asm volatile("s_wait_dscnt 0" ::: "memory");
     }
   };
 
@@ -1040,6 +1046,7 @@ __global__ void twoshot_4rank_wht_kernel(
           reinterpret_cast<unsigned int*>(s_sc[wid])[lane] =
               ((const unsigned int*)src_sc)[(long)c * 32 + lane];
           __builtin_amdgcn_wave_barrier();
+          asm volatile("s_wait_dscnt 0" ::: "memory");
           auto dec5 = [&](int t, unsigned int plo, unsigned int phi) {
             const int g = c * Cfg::kCg + t * kGpw + gw;
             if (g >= g_len) return;
@@ -1111,6 +1118,7 @@ __global__ void twoshot_4rank_wht_kernel(
             reinterpret_cast<unsigned int*>(s_sc[wid])[lane] =
                 ((const unsigned int*)src_sc)[(long)c * 8 + lane];
           __builtin_amdgcn_wave_barrier();
+          asm volatile("s_wait_dscnt 0" ::: "memory");
           auto dec12 = [&](int t, unsigned int w0, unsigned int w1, unsigned int w2) {
             const int g = c * Cfg::kCg + t * kGpw + gw;
             if (g >= g_len) return;
@@ -1128,7 +1136,10 @@ __global__ void twoshot_4rank_wht_kernel(
           dec12(2, q1.z, q1.w, q2.x);
           dec12(3, q2.y, q2.z, q2.w);
         }
-        if constexpr (BITS == 5 || BITS == 12) __builtin_amdgcn_wave_barrier();
+        if constexpr (BITS == 5 || BITS == 12) {
+          __builtin_amdgcn_wave_barrier();
+          asm volatile("s_wait_dscnt 0" ::: "memory");
+        }
       }
     }
   };
