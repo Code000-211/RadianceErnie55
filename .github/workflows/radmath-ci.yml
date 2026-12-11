@@ -85,7 +85,11 @@ jobs:
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
+          git config --global --add safe.directory '*'
           BASE_REF="${PR_BASE_SHA:-${PUSH_BEFORE_SHA:-}}"
+          if [[ "${BASE_REF}" =~ ^0+$ ]]; then
+            BASE_REF=""
+          fi
           EXTRA_FLAGS=()
           if [[ "${EVENT_NAME}" == "pull_request" && -n "${BASE_REF}" ]]; then
             # Always run smoke check if CI scripts themselves changed; otherwise skip cleanly when no .hip/.h changed
