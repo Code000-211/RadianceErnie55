@@ -25,6 +25,7 @@
 namespace {
 
 static inline bool is_bf16(const RadTensor* t) { return t && t->dtype == (uint32_t)RAD_BF16; }
+static inline bool is_i8(const RadTensor* t)   { return t && t->dtype == (uint32_t)RAD_I8; }
 static inline bool is_f32(const RadTensor* t)  { return t && t->dtype == (uint32_t)RAD_F32; }
 static inline bool is_i32(const RadTensor* t)  { return t && t->dtype == (uint32_t)RAD_I32; }
 
@@ -464,7 +465,7 @@ struct HcaAttnMeta {
     const uint16_t* q;
     const uint16_t* comp_kv;
     const int32_t*  comp_bt;
-    const uint16_t* raw_kv;
+    const void*     raw_kv;
     const int32_t*  raw_bt;
     /* The raw window group's seqused, or null for a table that starts at position 0. */
     const int32_t*  raw_used;
@@ -481,8 +482,9 @@ struct HcaAttnMeta {
     long q_r, q_h, o_r, o_h, comp_p, raw_p, raw_t;
     long cbt_r, cbt_c, rbt_r, rbt_c, pos_s, sink_s, used_s;
     float scale;
-    int _pad;
+    int raw_i8;
 };
+static_assert(sizeof(HcaAttnMeta) == 272, "HcaAttnMeta must have zero compiler padding");
 
 __device__ __forceinline__ void load16_bf16(const uint16_t* p, float out[16]) {
     if (((uintptr_t)p & 15u) == 0u) {
@@ -498,7 +500,7 @@ __device__ __forceinline__ void load16_bf16(const uint16_t* p, float out[16]) {
     }
 }
 
-template <bool SINK_BF16>
+template <bool SINK_BF16, bool RAW_I8 = false>
 __device__ __forceinline__ void attend_hca_body(HcaAttnMeta m) {
     const int tid   = (int)threadIdx.x;
     const int wid   = tid >> 5;
@@ -543,19 +545,31 @@ __device__ __forceinline__ void attend_hca_body(HcaAttnMeta m) {
     float val[16]   = {};
 
     for (int k = begin; k < end; ++k) {
-        const uint16_t* kptr = nullptr;
+        float kv[16];
         if (k < n_c) {
             const long p = (long)m.comp_bt[(long)s * m.cbt_r + (long)k * m.cbt_c];
             if (p < 0 || p >= m.comp_pages) continue;
-            kptr = m.comp_kv + p * m.comp_p + lane * 16;
+            load16_bf16(m.comp_kv + p * m.comp_p + lane * 16, kv);
         } else {
             const int tok = w_lo + (k - n_c) - first;
             const long p  = (long)m.raw_bt[(long)s * m.rbt_r + (long)(tok / m.bs) * m.rbt_c];
             if (p < 0 || p >= m.raw_pages) continue;
-            kptr = m.raw_kv + p * m.raw_p + (long)(tok % m.bs) * m.raw_t + lane * 16;
+            if constexpr (RAW_I8) {
+                const int8_t* rp = (const int8_t*)m.raw_kv + p * m.raw_p + (long)(tok % m.bs) * m.raw_t;
+                const float sc_kv = (float)*(const __fp16*)(rp + kHcaD + (lane >= 16 ? 2 : 0));
+                const uint32_t* qp = (const uint32_t*)(rp + lane * 16);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t w = qp[j];
+                    kv[4 * j + 0] = (float)(int8_t)(w & 0xffu) * sc_kv;
+                    kv[4 * j + 1] = (float)(int8_t)((w >> 8) & 0xffu) * sc_kv;
+                    kv[4 * j + 2] = (float)(int8_t)((w >> 16) & 0xffu) * sc_kv;
+                    kv[4 * j + 3] = (float)(int8_t)(w >> 24) * sc_kv;
+                }
+            } else {
+                load16_bf16((const uint16_t*)m.raw_kv + p * m.raw_p + (long)(tok % m.bs) * m.raw_t + lane * 16, kv);
+            }
         }
-        float kv[16];
-        load16_bf16(kptr, kv);
         float dot = 0.0f;
 #pragma unroll
         for (int j = 0; j < 16; ++j) dot += qv[j] * kv[j];
@@ -627,10 +641,10 @@ __device__ __forceinline__ void attend_hca_body(HcaAttnMeta m) {
     }
 }
 
-template <bool SINK_BF16, class CH = R4dUnchained>
+template <bool SINK_BF16, class CH = R4dUnchained, bool RAW_I8 = false>
 __global__ __launch_bounds__(128) void attend_hca(HcaAttnMeta m) {
     if (CH::on) r4d_chain_wait();
-    attend_hca_body<SINK_BF16>(m);
+    attend_hca_body<SINK_BF16, RAW_I8>(m);
     if (CH::on) r4d_chain_done();
 }
 
@@ -691,6 +705,24 @@ __global__ __launch_bounds__(128) void merge_hca(HcaAttnMeta m) {
     if (CH::on) r4d_chain_done();
 }
 
+__device__ __forceinline__ r4d_u32x4 hca_raw_i8_load8(const int8_t* rp, int ch) {
+    const float sc = (float)*(const __fp16*)(rp + kHcaD + (ch >= 32 ? 2 : 0));
+    const uint32_t* up = (const uint32_t*)(rp + ch * 8);
+    const uint32_t u0 = up[0], u1 = up[1];
+    uint16_t b[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        b[i]     = f32_to_bf16((float)(int8_t)((u0 >> (8 * i)) & 0xffu) * sc);
+        b[4 + i] = f32_to_bf16((float)(int8_t)((u1 >> (8 * i)) & 0xffu) * sc);
+    }
+    return (r4d_u32x4){
+        (uint32_t)b[0] | ((uint32_t)b[1] << 16),
+        (uint32_t)b[2] | ((uint32_t)b[3] << 16),
+        (uint32_t)b[4] | ((uint32_t)b[5] << 16),
+        (uint32_t)b[6] | ((uint32_t)b[7] << 16),
+    };
+}
+
 /* The prefill form's key list (r4d_latent_mqa_wmma.h): the scalar kernel's compressed blocks
  * then window tokens, supporting both causal (anchor 0) and block-anchored (anchor 1) forms. */
 struct HcaSrc {
@@ -698,14 +730,17 @@ struct HcaSrc {
         r4d_lmqa::Common c;
         const uint16_t*  comp_kv;
         const int32_t*   comp_bt;
-        const uint16_t*  raw_kv;
+        const void*      raw_kv;
         const int32_t*   raw_bt;
         const int32_t*   raw_used;
         const int32_t*   pos;
         const int32_t*   cu;
-        int  rows, ratio, window, bs, bs_shift, bs_mask, seqs, comp_blocks, raw_blocks, anchor, row_off;
+        int  rows, ratio, window, bs, bs_shift, bs_mask, seqs, comp_blocks, raw_blocks, anchor, row_off, raw_i8;
         long comp_pages, raw_pages, comp_p, raw_p, raw_t, cbt_r, cbt_c, rbt_r, rbt_c, pos_s, used_s;
     };
+    static_assert(sizeof(Meta) == sizeof(r4d_lmqa::Common) + 7 * sizeof(void*) +
+                  12 * sizeof(int) + 11 * sizeof(long),
+                  "HcaSrc::Meta must have zero compiler padding");
     int s = 0, n_c = 0, w_lo = 0, first = 0;
     __device__ int init(const Meta& m, int r) {
         const int gr = r + m.row_off;
@@ -734,7 +769,22 @@ struct HcaSrc {
         const int off = (m.bs_shift >= 0) ? (tok & m.bs_mask)  : (tok % m.bs);
         const long p  = (long)m.raw_bt[(long)s * m.rbt_r + (long)blk * m.rbt_c];
         if (p < 0 || p >= m.raw_pages) return nullptr;
-        return m.raw_kv + p * m.raw_p + (long)off * m.raw_t;
+        return (const uint16_t*)m.raw_kv + p * m.raw_p + (long)off * m.raw_t;
+    }
+    __device__ bool load8(const Meta& m, int k, int ch, r4d_u32x4& out) const {
+        if (k < n_c) {
+            const long p = (long)m.comp_bt[(long)s * m.cbt_r + (long)k * m.cbt_c];
+            if (p < 0 || p >= m.comp_pages) return false;
+            out = *(const r4d_u32x4*)(m.comp_kv + p * m.comp_p + ch * 8);
+            return true;
+        }
+        const int tok = w_lo + (k - n_c) - first;
+        const int blk = (m.bs_shift >= 0) ? (tok >> m.bs_shift) : (tok / m.bs);
+        const int off = (m.bs_shift >= 0) ? (tok & m.bs_mask)  : (tok % m.bs);
+        const long p  = (long)m.raw_bt[(long)s * m.rbt_r + (long)blk * m.rbt_c];
+        if (p < 0 || p >= m.raw_pages) return false;
+        out = hca_raw_i8_load8((const int8_t*)m.raw_kv + p * m.raw_p + (long)off * m.raw_t, ch);
+        return true;
     }
 };
 
@@ -773,7 +823,8 @@ __device__ __forceinline__ bool hca_row_bounds(
     return true;
 }
 
-__device__ __forceinline__ const uint16_t* hca_union_key(
+template <bool RAW_I8 = false>
+__device__ __forceinline__ const void* hca_union_key(
     const HcaSrc::Meta& m, int s, int first, int p_nc, int p_wlo, int total, int k) {
     if (k < 0 || k >= total) return nullptr;
     if (k < p_nc) {
@@ -787,10 +838,11 @@ __device__ __forceinline__ const uint16_t* hca_union_key(
     const int off = (m.bs_shift >= 0) ? (tok & m.bs_mask)  : (tok % m.bs);
     const long p = (long)m.raw_bt[(long)s * m.rbt_r + (long)blk * m.rbt_c];
     if (p < 0 || p >= m.raw_pages) return nullptr;
-    return m.raw_kv + p * m.raw_p + (long)off * m.raw_t;
+    if constexpr (RAW_I8) return (const int8_t*)m.raw_kv + p * m.raw_p + (long)off * m.raw_t;
+    return (const uint16_t*)m.raw_kv + p * m.raw_p + (long)off * m.raw_t;
 }
 
-template <int HEADS, int QROWS, int SINK, bool SPLIT = false>
+template <int HEADS, int QROWS, int SINK, bool SPLIT = false, bool RAW_I8 = false>
 __device__ __forceinline__ void hca_attn_wmma_multirow_body(
     HcaSrc::Meta M, float* __restrict__ scratch, int n_splits) {
     static_assert((HEADS == 16 && QROWS == 4) || (HEADS == 32 && QROWS == 2),
@@ -901,12 +953,23 @@ __device__ __forceinline__ void hca_attn_wmma_multirow_body(
         bool oka = false, okb = false;
         auto fetch = [&](int kt) __attribute__((always_inline)) {
             const int k = kt * 16 + 2 * kp;
-            const uint16_t* ra = hca_union_key(M, ps, pfirst, p_nc, p_wlo, total, k);
-            const uint16_t* rb = hca_union_key(M, ps, pfirst, p_nc, p_wlo, total, k + 1);
+            const void* ra = hca_union_key<RAW_I8>(M, ps, pfirst, p_nc, p_wlo, total, k);
+            const void* rb = hca_union_key<RAW_I8>(M, ps, pfirst, p_nc, p_wlo, total, k + 1);
             oka = ra != nullptr;
             okb = rb != nullptr;
-            pa = ra ? *(const r4d_u32x4*)(ra + ch * 8) : (r4d_u32x4){0u, 0u, 0u, 0u};
-            pb = rb ? *(const r4d_u32x4*)(rb + ch * 8) : (r4d_u32x4){0u, 0u, 0u, 0u};
+            if constexpr (RAW_I8) {
+                pa = ra ? (k < p_nc ? *(const r4d_u32x4*)((const uint16_t*)ra + ch * 8)
+                                    : hca_raw_i8_load8((const int8_t*)ra, ch))
+                        : (r4d_u32x4){0u, 0u, 0u, 0u};
+                pb = rb ? ((k + 1) < p_nc ? *(const r4d_u32x4*)((const uint16_t*)rb + ch * 8)
+                                          : hca_raw_i8_load8((const int8_t*)rb, ch))
+                        : (r4d_u32x4){0u, 0u, 0u, 0u};
+            } else {
+                pa = ra ? *(const r4d_u32x4*)((const uint16_t*)ra + ch * 8)
+                        : (r4d_u32x4){0u, 0u, 0u, 0u};
+                pb = rb ? *(const r4d_u32x4*)((const uint16_t*)rb + ch * 8)
+                        : (r4d_u32x4){0u, 0u, 0u, 0u};
+            }
         };
 
         if (kt_lo < kt_hi) fetch(kt_lo);
@@ -1065,18 +1128,18 @@ __device__ __forceinline__ void hca_attn_wmma_multirow_body(
             r4d_lmqa::lmqa_pack_bf16(o[c][6] * inv, o[c][7] * inv));
 }
 
-template <int HEADS, int QROWS, int SINK, class CH = R4dUnchained>
+template <int HEADS, int QROWS, int SINK, class CH = R4dUnchained, bool RAW_I8 = false>
 __global__ __launch_bounds__(512) void hca_attn_wmma_multirow(HcaSrc::Meta M) {
     if constexpr (CH::on) r4d_chain_wait();
-    hca_attn_wmma_multirow_body<HEADS, QROWS, SINK, false>(M, nullptr, 1);
+    hca_attn_wmma_multirow_body<HEADS, QROWS, SINK, false, RAW_I8>(M, nullptr, 1);
     if constexpr (CH::on) r4d_chain_done();
 }
 
-template <int HEADS, int QROWS, class CH = R4dUnchained>
+template <int HEADS, int QROWS, class CH = R4dUnchained, bool RAW_I8 = false>
 __global__ __launch_bounds__(512) void hca_attn_wmma_splitk(
     HcaSrc::Meta M, float* __restrict__ scratch, int n_splits) {
     if constexpr (CH::on) r4d_chain_wait();
-    hca_attn_wmma_multirow_body<HEADS, QROWS, 0, true>(M, scratch, n_splits);
+    hca_attn_wmma_multirow_body<HEADS, QROWS, 0, true, RAW_I8>(M, scratch, n_splits);
     if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -1902,10 +1965,12 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
         return R4D_NO(RAD_E_INVAL);
     if (comp && (!comp_kv || !comp_bt)) return R4D_NO(RAD_E_INVAL);
 
-    if (!is_bf16(q) || (comp && (!is_bf16(comp_kv) || !is_i32(comp_bt))) || !is_bf16(raw_kv) ||
+    if (!is_bf16(q) || (comp && (!is_bf16(comp_kv) || !is_i32(comp_bt))) ||
+        (!is_bf16(raw_kv) && !is_i8(raw_kv)) ||
         !is_i32(raw_bt) || !is_i32(positions) || !is_i32(cu) ||
         (!is_f32(sinks) && !is_bf16(sinks)) || !is_bf16(out) || (raw_used && !is_i32(raw_used)))
         return R4D_NO(RAD_E_DTYPE);
+    const bool raw_i8 = is_i8(raw_kv);
 
     const long M_t   = q->rank >= 2 ? (long)q->shape[0] : 0;
     const long M_p   = (long)r4d_geti_or(a, "M", M_t);
@@ -1928,11 +1993,14 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     long comp_p = 0;
     if (comp && !parse_inner_contig_bf16(comp_kv, 1, D, &comp_p)) return R4D_NO(RAD_E_SHAPE);
 
+    const long min_raw_d = raw_i8 ? (D + 4) : D;
     if (raw_kv->rank != 4 || raw_kv->shape[0] < 1 || raw_kv->shape[1] != 1 ||
-        raw_kv->shape[2] != bs || raw_kv->shape[3] < D ||
-        raw_kv->stride[3] != 1 || raw_kv->stride[2] < D ||
+        raw_kv->shape[2] != bs || raw_kv->shape[3] < min_raw_d ||
+        raw_kv->stride[3] != 1 || raw_kv->stride[2] < min_raw_d ||
         raw_kv->stride[0] < bs * raw_kv->stride[2])
         return R4D_NO(RAD_E_SHAPE);
+    if (raw_i8 && !r4d_lmqa::aligned4_b(raw_kv->data, (long)raw_kv->stride[0], (long)raw_kv->stride[2]))
+        return R4D_NO(RAD_E_ALIGN);
 
     if (cu->rank != 1 || !r4d_contig(cu) || cu->shape[0] < 2) return R4D_NO(RAD_E_SHAPE);
     const long seqs = (long)cu->shape[0] - 1;
@@ -1959,7 +2027,7 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     m.q              = (const uint16_t*)q->data;
     m.comp_kv        = comp ? (const uint16_t*)comp_kv->data : nullptr;
     m.comp_bt        = comp ? (const int32_t*)comp_bt->data : nullptr;
-    m.raw_kv         = (const uint16_t*)raw_kv->data;
+    m.raw_kv         = raw_kv->data;
     m.raw_bt         = (const int32_t*)raw_bt->data;
     m.raw_used       = raw_used ? (const int32_t*)raw_used->data : nullptr;
     m.used_s         = raw_used ? (long)raw_used->stride[0] : 0;
@@ -1995,12 +2063,14 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     m.pos_s          = (long)positions->stride[0];
     m.sink_s         = (long)sinks->stride[0];
     m.scale          = scale;
+    m.raw_i8         = raw_i8 ? 1 : 0;
 
     const bool sink_bf16 = is_bf16(sinks);
 
     const bool wmma_aligned =
         r4d_lmqa::aligned16(q->data, q_r, q_h) && r4d_lmqa::aligned16(out->data, o_r, o_h) &&
-        r4d_lmqa::aligned16(raw_kv->data, m.raw_p, m.raw_t) &&
+        (raw_i8 ? r4d_lmqa::aligned4_b(raw_kv->data, m.raw_p, m.raw_t)
+                : r4d_lmqa::aligned16(raw_kv->data, m.raw_p, m.raw_t)) &&
         (!comp || r4d_lmqa::aligned16(comp_kv->data, comp_p));
     auto make_wmma_meta = [&]() {
         HcaSrc::Meta w{};
@@ -2018,7 +2088,7 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
         w.bs_mask = (int)bs - 1;
         w.seqs = m.seqs;
         w.comp_blocks = m.comp_blocks; w.raw_blocks = m.raw_blocks; w.anchor = m.anchor;
-        w.row_off = m.row_off;
+        w.row_off = m.row_off; w.raw_i8 = m.raw_i8;
         w.comp_pages = m.comp_pages; w.raw_pages = m.raw_pages; w.comp_p = m.comp_p;
         w.raw_p = m.raw_p; w.raw_t = m.raw_t; w.cbt_r = m.cbt_r; w.cbt_c = m.cbt_c;
         w.rbt_r = m.rbt_r; w.rbt_c = m.rbt_c; w.pos_s = m.pos_s; w.used_s = m.used_s;
@@ -2047,26 +2117,31 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
         HcaSrc::Meta w = make_wmma_meta();
         if (nrg >= 12) {
             const int sk_kind = sinks ? (sink_bf16 ? 2 : 1) : 0;
-            auto emit_dir = [&](auto hh, auto qr_c, auto sk_c, auto ch) -> int {
+            auto emit_dir = [&](auto hh, auto qr_c, auto sk_c, auto ch, auto ri8) -> int {
                 constexpr int HH = decltype(hh)::value, QR = decltype(qr_c)::value;
                 constexpr int SK = decltype(sk_c)::value;
+                constexpr bool RI8 = decltype(ri8)::value;
                 using CH = decltype(ch);
-                return R4D_EMIT(s, (hca_attn_wmma_multirow<HH, QR, SK, CH>),
+                return R4D_EMIT(s, (hca_attn_wmma_multirow<HH, QR, SK, CH, RI8>),
                                 dim3((unsigned)nrg), dim3(512), 0, w);
             };
-            auto emit_dir_sk = [&](auto hh, auto qr_c, auto ch) -> int {
-                if (sk_kind == 2) return emit_dir(hh, qr_c, std::integral_constant<int, 2>{}, ch);
-                if (sk_kind == 1) return emit_dir(hh, qr_c, std::integral_constant<int, 1>{}, ch);
-                return emit_dir(hh, qr_c, std::integral_constant<int, 0>{}, ch);
+            auto emit_dir_sk = [&](auto hh, auto qr_c, auto ch, auto ri8) -> int {
+                if (sk_kind == 2) return emit_dir(hh, qr_c, std::integral_constant<int, 2>{}, ch, ri8);
+                if (sk_kind == 1) return emit_dir(hh, qr_c, std::integral_constant<int, 1>{}, ch, ri8);
+                return emit_dir(hh, qr_c, std::integral_constant<int, 0>{}, ch, ri8);
             };
-            auto emit_dir_h = [&](auto ch) -> int {
+            auto emit_dir_h = [&](auto ch, auto ri8) -> int {
                 if (heads == 16)
                     return emit_dir_sk(std::integral_constant<int, 16>{},
-                                       std::integral_constant<int, 4>{}, ch);
+                                       std::integral_constant<int, 4>{}, ch, ri8);
                 return emit_dir_sk(std::integral_constant<int, 32>{},
-                                   std::integral_constant<int, 2>{}, ch);
+                                   std::integral_constant<int, 2>{}, ch, ri8);
             };
-            return chain ? emit_dir_h(r4dchain{}) : emit_dir_h(R4dUnchained{});
+            if (raw_i8)
+                return chain ? emit_dir_h(r4dchain{}, std::true_type{})
+                             : emit_dir_h(R4dUnchained{}, std::true_type{});
+            return chain ? emit_dir_h(r4dchain{}, std::false_type{})
+                         : emit_dir_h(R4dUnchained{}, std::false_type{});
         }
         if (a && a->scratch) {
             int sk = std::min(4, std::max(2, 16 / nrg));
@@ -2077,26 +2152,33 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
                 m.out_or_scratch = a->scratch;
                 const dim3 sgrid((unsigned)nrg, (unsigned)sk);
                 const dim3 mgrid((unsigned)M, (unsigned)((heads + 3) / 4));
-                auto emit_sk = [&](auto hh, auto qr_c, auto sb, auto ch) -> int {
+                auto emit_sk = [&](auto hh, auto qr_c, auto sb, auto ch, auto ri8) -> int {
                     constexpr int HH = decltype(hh)::value, QR = decltype(qr_c)::value;
-                    constexpr bool SB = decltype(sb)::value;
+                    constexpr bool SB = decltype(sb)::value, RI8 = decltype(ri8)::value;
                     using CH = decltype(ch);
-                    const int rc = R4D_EMIT(s, (hca_attn_wmma_splitk<HH, QR, CH>), sgrid, dim3(512), 0,
+                    const int rc = R4D_EMIT(s, (hca_attn_wmma_splitk<HH, QR, CH, RI8>), sgrid, dim3(512), 0,
                                             w, (float*)a->scratch, sk);
                     if (rc != RAD_OK) return rc;
                     return R4D_EMIT(s, (merge_hca<SB, CH>), mgrid, dim3(128), 0, m);
                 };
-                auto emit_sk_h = [&](auto sb, auto ch) -> int {
+                auto emit_sk_h = [&](auto sb, auto ch, auto ri8) -> int {
                     if (heads == 16) return emit_sk(std::integral_constant<int, 16>{},
-                                                    std::integral_constant<int, 4>{}, sb, ch);
+                                                    std::integral_constant<int, 4>{}, sb, ch, ri8);
                     return emit_sk(std::integral_constant<int, 32>{},
-                                   std::integral_constant<int, 2>{}, sb, ch);
+                                   std::integral_constant<int, 2>{}, sb, ch, ri8);
                 };
+                if (raw_i8) {
+                    if (sink_bf16)
+                        return chain ? emit_sk_h(std::true_type{}, r4dchain{}, std::true_type{})
+                                     : emit_sk_h(std::true_type{}, R4dUnchained{}, std::true_type{});
+                    return chain ? emit_sk_h(std::false_type{}, r4dchain{}, std::true_type{})
+                                 : emit_sk_h(std::false_type{}, R4dUnchained{}, std::true_type{});
+                }
                 if (sink_bf16)
-                    return chain ? emit_sk_h(std::true_type{}, r4dchain{})
-                                 : emit_sk_h(std::true_type{}, R4dUnchained{});
-                return chain ? emit_sk_h(std::false_type{}, r4dchain{})
-                             : emit_sk_h(std::false_type{}, R4dUnchained{});
+                    return chain ? emit_sk_h(std::true_type{}, r4dchain{}, std::false_type{})
+                                 : emit_sk_h(std::true_type{}, R4dUnchained{}, std::false_type{});
+                return chain ? emit_sk_h(std::false_type{}, r4dchain{}, std::false_type{})
+                             : emit_sk_h(std::false_type{}, R4dUnchained{}, std::false_type{});
             }
         }
     }
@@ -2104,41 +2186,54 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     /* A prefill chunk: one 16/32/48/64-head WMMA workgroup a row (r4d_latent_mqa_wmma.h). */
     if (M >= r4d_lmqa::kMinRows && r4d_lmqa::heads_ok(heads) && wmma_aligned) {
         HcaSrc::Meta w = make_wmma_meta();
-        auto wl = [&](auto hh, auto sk) {
+        auto wl = [&](auto hh, auto sk, auto ri8) {
             constexpr int HH = decltype(hh)::value, SK = decltype(sk)::value;
-            return R4D_EMIT(s, (r4d_lmqa::latent_mqa_wmma<HcaSrc, HH, 0, SK>), dim3((unsigned)M),
-                            dim3(r4d_lmqa::wmma_threads(HH)), 0, w);
+            constexpr bool RI8 = decltype(ri8)::value;
+            return R4D_EMIT(s, (r4d_lmqa::latent_mqa_wmma<HcaSrc, HH, 0, SK, false, RI8>),
+                            dim3((unsigned)M), dim3(r4d_lmqa::wmma_threads(HH)), 0, w);
         };
-        auto wm = [&](auto hh, auto qr, auto sk) {
+        auto wm = [&](auto hh, auto qr, auto sk, auto ri8) {
             constexpr int HH = decltype(hh)::value, QR = decltype(qr)::value, SK = decltype(sk)::value;
-            return R4D_EMIT(s, (hca_attn_wmma_multirow<HH, QR, SK>),
+            constexpr bool RI8 = decltype(ri8)::value;
+            return R4D_EMIT(s, (hca_attn_wmma_multirow<HH, QR, SK, R4dUnchained, RI8>),
                             dim3((unsigned)((M + QR - 1) / QR)), dim3(512), 0, w);
         };
-        auto wh = [&](auto sk) {
+        auto wh = [&](auto sk, auto ri8) {
             if (heads == 16) return wm(std::integral_constant<int, 16>{},
-                                       std::integral_constant<int, 4>{}, sk);
+                                       std::integral_constant<int, 4>{}, sk, ri8);
             if (heads == 32) return wm(std::integral_constant<int, 32>{},
-                                       std::integral_constant<int, 2>{}, sk);
-            if (heads == 48) return wl(std::integral_constant<int, 48>{}, sk);
-            return wl(std::integral_constant<int, 64>{}, sk);
+                                       std::integral_constant<int, 2>{}, sk, ri8);
+            if (heads == 48) return wl(std::integral_constant<int, 48>{}, sk, ri8);
+            return wl(std::integral_constant<int, 64>{}, sk, ri8);
         };
-        if (sink_bf16) return wh(std::integral_constant<int, 2>{});
-        return wh(std::integral_constant<int, 1>{});
+        if (raw_i8) {
+            if (sink_bf16) return wh(std::integral_constant<int, 2>{}, std::true_type{});
+            return wh(std::integral_constant<int, 1>{}, std::true_type{});
+        }
+        if (sink_bf16) return wh(std::integral_constant<int, 2>{}, std::false_type{});
+        return wh(std::integral_constant<int, 1>{}, std::false_type{});
     }
 
     const dim3 agrid((unsigned)M, (unsigned)((heads + 3) / 4), (unsigned)splits);
     const dim3 mgrid((unsigned)M, (unsigned)((heads + 3) / 4));
-    auto emit_pair = [&](auto sb, auto ch) -> int {
-        constexpr bool SB = decltype(sb)::value;
+    auto emit_pair = [&](auto sb, auto ch, auto ri8) -> int {
+        constexpr bool SB = decltype(sb)::value, RI8 = decltype(ri8)::value;
         using CH = decltype(ch);
-        const int rc = R4D_EMIT(s, (attend_hca<SB, CH>), agrid, dim3(128), 0, m);
+        const int rc = R4D_EMIT(s, (attend_hca<SB, CH, RI8>), agrid, dim3(128), 0, m);
         if (rc != RAD_OK || splits <= 1) return rc;
         return R4D_EMIT(s, (merge_hca<SB, CH>), mgrid, dim3(128), 0, m);
     };
-    if (sink_bf16) {
-        return chain ? emit_pair(std::true_type{}, r4dchain{})
-                     : emit_pair(std::true_type{}, R4dUnchained{});
+    if (raw_i8) {
+        if (sink_bf16)
+            return chain ? emit_pair(std::true_type{}, r4dchain{}, std::true_type{})
+                         : emit_pair(std::true_type{}, R4dUnchained{}, std::true_type{});
+        return chain ? emit_pair(std::false_type{}, r4dchain{}, std::true_type{})
+                     : emit_pair(std::false_type{}, R4dUnchained{}, std::true_type{});
     }
-    return chain ? emit_pair(std::false_type{}, r4dchain{})
-                 : emit_pair(std::false_type{}, R4dUnchained{});
+    if (sink_bf16) {
+        return chain ? emit_pair(std::true_type{}, r4dchain{}, std::false_type{})
+                     : emit_pair(std::true_type{}, R4dUnchained{}, std::false_type{});
+    }
+    return chain ? emit_pair(std::false_type{}, r4dchain{}, std::false_type{})
+                 : emit_pair(std::false_type{}, R4dUnchained{}, std::false_type{});
 }

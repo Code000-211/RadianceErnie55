@@ -524,7 +524,9 @@ AVX_KERNEL(hca_attn) {
     const bool comp = ratio > 0;
     if (!q || !raw_kv || !raw_bt || !positions || !cu || !sinks || !out) return RAD_E_INVAL;
     if (comp && (!comp_kv || !comp_bt)) return RAD_E_INVAL;
-    if (!is_fdt(q->dtype) || (comp && comp_kv->dtype != q->dtype) || raw_kv->dtype != q->dtype ||
+    const bool raw_i8 = raw_kv->dtype == (uint32_t)RAD_I8;
+    if (!is_fdt(q->dtype) || (comp && comp_kv->dtype != q->dtype) ||
+        (!raw_i8 && raw_kv->dtype != q->dtype) ||
         out->dtype != q->dtype || !is_fdt(sinks->dtype))
         return RAD_E_DTYPE;
     if ((comp && !is_idt(comp_bt->dtype)) || !is_idt(raw_bt->dtype) || !is_idt(positions->dtype) ||
@@ -547,9 +549,10 @@ AVX_KERNEL(hca_attn) {
     int64_t comp_ps = 0;
     if (comp && !parse_inner_contig(comp_kv, 1, D, &comp_ps)) return RAD_E_SHAPE;
     const int64_t comp_pages = comp ? comp_kv->shape[0] : 0;
+    const int64_t min_raw_d = raw_i8 ? (D + 4) : D;
     if (raw_kv->rank != 4 || raw_kv->shape[0] < 1 || raw_kv->shape[1] != 1 ||
-        raw_kv->shape[2] != bs || raw_kv->shape[3] < D || raw_kv->stride[3] != 1 ||
-        raw_kv->stride[2] < D || raw_kv->stride[0] < bs * raw_kv->stride[2])
+        raw_kv->shape[2] != bs || raw_kv->shape[3] < min_raw_d || raw_kv->stride[3] != 1 ||
+        raw_kv->stride[2] < min_raw_d || raw_kv->stride[0] < bs * raw_kv->stride[2])
         return RAD_E_SHAPE;
     const int64_t raw_pages = raw_kv->shape[0], raw_ps = raw_kv->stride[0],
                   raw_ts = raw_kv->stride[2];
@@ -627,12 +630,25 @@ AVX_KERNEL(hca_attn) {
             scores.push_back(sc);
             is_raw.push_back(0);
         }
+        auto load_raw = [&](int64_t kb) -> const float* {
+            if (!raw_i8) return run_f32(raw_kv, kb, D, kv);
+            const uint8_t* row = (const uint8_t*)raw_kv->data + kb;
+            uint16_t ks_b = 0, vs_b = 0;
+            std::memcpy(&ks_b, row + D, 2);
+            std::memcpy(&vs_b, row + D + 2, 2);
+            const float ks = rad_f16_to_f32(ks_b), vs = rad_f16_to_f32(vs_b);
+            const int8_t* i8 = (const int8_t*)row;
+            const int64_t half = D / 2;
+            for (int64_t d = 0; d < half; ++d) kv[d] = (float)i8[d] * ks;
+            for (int64_t d = half; d < D; ++d) kv[d] = (float)i8[d] * vs;
+            return kv;
+        };
         for (int64_t t = w_lo; t < w_hi; ++t) {
             const int64_t j = t - first;
             const int64_t p = ldi(raw_bt, s * rbt_rs + (j / bs) * rbt_cs);
             if (p < 0 || p >= raw_pages) continue;
             const int64_t kb = p * raw_ps + (j % bs) * raw_ts;
-            const float sc = vdot(qv, run_f32(raw_kv, kb, D, kv), D) * scale;
+            const float sc = vdot(qv, load_raw(kb), D) * scale;
             if (sc > mx) mx = sc;
             off.push_back(kb);
             scores.push_back(sc);
@@ -648,7 +664,8 @@ AVX_KERNEL(hca_attn) {
         for (size_t k = 0; k < off.size(); ++k) {
             const float wgt = sc_exp(scores[k] - mx);
             den += wgt;
-            vaxpy(acc, wgt, run_f32(is_raw[k] ? raw_kv : comp_kv, off[k], D, kv), D);
+            const float* vrow = is_raw[k] ? load_raw(off[k]) : run_f32(comp_kv, off[k], D, kv);
+            vaxpy(acc, wgt, vrow, D);
         }
         const float inv_den = 1.0f / den;
         for (int64_t d = 0; d < D; ++d) acc[d] *= inv_den;

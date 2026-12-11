@@ -235,7 +235,9 @@ __global__ __launch_bounds__(128) void mhc_partial_vec_kernel(const uint16_t* h,
 
 __device__ __forceinline__ void gen_lds_barrier() {
 #if defined(__GFX12__)
+    // On gfx1201, LLVM omits s_wait_dscnt 0 for a local-only fence; emit it explicitly so LDS stores land before barrier.
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    asm volatile("s_wait_dscnt 0" ::: "memory");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 #else

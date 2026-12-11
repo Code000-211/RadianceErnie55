@@ -806,13 +806,10 @@ int ref_moe_gemm_w4a4(const RadArgs* a, RadStream) { return moe_gemm_w4_impl(a, 
  *
  * The inverse permutation is rebuilt per block of tokens into a fixed stack array, one pass over
  * sorted_tok per block, so the op needs no scratch or allocation. */
-int ref_moe_gather(const RadArgs* a, RadStream) {
-    /* Operands are positional: an absent shared pair is two null slots, which `have` would
-     * refuse. */
+static int moe_gather_impl(const RadArgs* a, bool given) {
     if (a->n_t < 6) return RAD_E_INVAL;
     const RadTensor *ye = &a->t[0], *ew = &a->t[1], *sorted = &a->t[2], *Y = &a->t[5];
     if (!ye->data || !ew->data || !sorted->data || !Y->data) return RAD_E_INVAL;
-    /* The shared arm, folded: y = bf16(shared * act(gate)) + bf16(gathered). A pair or neither. */
     const RadTensor *sh = t_in(a, 3), *sg = t_in(a, 4);
     if ((sh != nullptr) != (sg != nullptr)) return RAD_E_INVAL;
     const char* const act = p_str(a, "act", "none");
@@ -839,11 +836,13 @@ int ref_moe_gather(const RadArgs* a, RadStream) {
         int32_t inv[INV_MAX];
         const int64_t t0 = b * tb, t1 = (t0 + tb < M) ? t0 + tb : M;
         const int64_t span = (t1 - t0) * top_k;
-        for (int64_t i = 0; i < span; ++i) inv[i] = -1;
-        for (int64_t i = 0; i < T; ++i) {
-            const int64_t f = ld_int(sorted->dtype, sorted->data, offlin(sorted, i));
-            if (f < t0 * top_k || f >= t1 * top_k) continue;
-            inv[f - t0 * top_k] = (int32_t)i;
+        if (!given) {
+            for (int64_t i = 0; i < span; ++i) inv[i] = -1;
+            for (int64_t i = 0; i < T; ++i) {
+                const int64_t f = ld_int(sorted->dtype, sorted->data, offlin(sorted, i));
+                if (f < t0 * top_k || f >= t1 * top_k) continue;
+                inv[f - t0 * top_k] = (int32_t)i;
+            }
         }
         for (int64_t t = t0; t < t1; ++t) {
             float gate = 0.0f;
@@ -854,10 +853,12 @@ int ref_moe_gather(const RadArgs* a, RadStream) {
             for (int64_t c = 0; c < n; ++c) {
                 float acc = 0.0f;
                 for (int64_t j = 0; j < top_k; ++j) {
-                    const int32_t i = inv[(t - t0) * top_k + j];
+                    const int64_t i = given
+                        ? ld_int(sorted->dtype, sorted->data, offlin(sorted, t * top_k + j))
+                        : (int64_t)inv[(t - t0) * top_k + j];
                     if (i < 0) continue;
                     acc += ldt(ew, rowoff(ew, t, top_k) + j * laststride(ew)) *
-                           ldt(ye, (int64_t)i * ye_rs + c * ye_cs);
+                           ldt(ye, i * ye_rs + c * ye_cs);
                 }
                 const int64_t yo = t * y_rs + c * y_cs;
                 /* The stores round as the unfused pair does: the gather's result and scale_rows'
@@ -871,6 +872,48 @@ int ref_moe_gather(const RadArgs* a, RadStream) {
         }
     }
     return RAD_OK;
+}
+
+int ref_moe_gather(const RadArgs* a, RadStream) {
+    return moe_gather_impl(a, false);
+}
+
+int ref_moe_gather_inv(const RadArgs* a, RadStream) {
+    return moe_gather_impl(a, true);
+}
+
+int ref_moe_gather_inv_i8g(const RadArgs* a, RadStream) {
+    if (!have(a, 6)) return RAD_E_INVAL;
+    const RadTensor *ye = &a->t[0], *ew = &a->t[1], *inv = &a->t[2];
+    const RadTensor *q8 = &a->t[3], *s8 = &a->t[4], *Y = &a->t[5];
+    const int64_t M = p_int(a, "M", numel(Y) / std::max<int64_t>(1, p_int(a, "n", 1)));
+    const int64_t n = p_int(a, "n", 0), top_k = p_int(a, "top_k", 0), g = p_int(a, "group", 0);
+    if (n <= 0 || top_k <= 0 || g <= 0 || n % g != 0) return RAD_E_SHAPE;
+    if (M <= 0 || numel(q8) < M * n || numel(s8) < M * (n / g)) return RAD_E_SHAPE;
+
+    RadTensor gt[6] = { *ye, *ew, *inv, RadTensor{}, RadTensor{}, *Y };
+    const char* dt = p_str(a, "dtype", "bf16");
+    RadParam gp[4] = {
+        { "M", RAD_P_INT, M, 0, nullptr, 0.0 },
+        { "n", RAD_P_INT, n, 0, nullptr, 0.0 },
+        { "top_k", RAD_P_INT, top_k, 0, nullptr, 0.0 },
+        { "dtype", RAD_P_STR, 0, 0, dt, 0.0 },
+    };
+    RadArgs ga{};
+    ga.t = gt; ga.n_t = 6; ga.p = gp; ga.n_p = 4; ga.world_size = a->world_size;
+    int rc = ref_moe_gather_inv(&ga, nullptr);
+    if (rc != RAD_OK) return rc;
+
+    RadTensor qt[3] = { *Y, *q8, *s8 };
+    RadParam qp[4] = {
+        { "M", RAD_P_INT, M, 0, nullptr, 0.0 },
+        { "n", RAD_P_INT, n, 0, nullptr, 0.0 },
+        { "group", RAD_P_INT, g, 0, nullptr, 0.0 },
+        { "dtype", RAD_P_STR, 0, 0, dt, 0.0 },
+    };
+    RadArgs qa{};
+    qa.t = qt; qa.n_t = 3; qa.p = qp; qa.n_p = 4; qa.world_size = a->world_size;
+    return ref_had_quant_act_i8g(&qa, nullptr);
 }
 
 /* One step of a selection sort over `n` candidates: the unused one with the largest value, ties to

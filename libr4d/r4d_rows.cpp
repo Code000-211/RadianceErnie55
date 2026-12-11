@@ -1747,6 +1747,10 @@ static const RadConstraint cMoeGemmBf16[] = {
 static const RadConstraint cMoeGather[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cMoeGatherQ8[] = {
+    C_GE("M", 1), C_DIV("n", 256), C_EQ("top_k", 16), C_IN("group", "128 256"),
+    C_IN("dtype", "bf16"),
+};
 
 /* R <= 32 is stage 2's PT (R4D_TOPK_PT2): a lane holds the whole answer, so no distribution of the
  * candidates over lanes can lose one. The merge and the rerank share the limit. */
@@ -2461,6 +2465,12 @@ static const RadTunable tTopk[] = {
 static const int64_t kMvRb[] = { 0, 1, 2, 4, 8 };
 static const RadTunable tMv[] = {
   { "rb", kMvRb, NELEM(kMvRb), 0, "rows of the weight one wave owns. 0 = libr4d's own rule" },
+};
+
+static const int64_t kMoeGatherForm[] = { 0, 1, 2, 3 };
+static const RadTunable tMoeGather[] = {
+  { "form", kMoeGatherForm, NELEM(kMoeGatherForm), 0,
+    "1 a column a thread, 2 a wave a token, 3 sixteen slots; 0 = the launcher's rule" },
 };
 
 /* ==================================================================================== the rows */
@@ -4913,17 +4923,23 @@ ROW_DEV_NOTUNE("moe_gemm_bf16", "moe_gemm", "moe",
     "bf16 activation, bf16 weight as the checkpoint stores it ([N, K] row-major, no layout hook), f32 accumulate over the whole of K, bf16 out rounded to nearest-even",
     R4D_PRIO_ONLY, cMoeGemmBf16, r4d_rad_moe_gemm_bf16, r4d_rad_moe_gemm_bf16_scratch),
 
-ROW_DEV_NOTUNE("moe_gather_bf16", "moe_gather", "moe",
+ROW_DEV("moe_gather_bf16", "moe_gather", "moe",
     "the weighted scatter back to token order, summing a token's slots in ascending slot order",
     "any M and n; the inverse permutation is built in scratch rather than searched",
     "bf16 in and out",
-    R4D_PRIO_ONLY, cMoeGather, r4d_rad_moe_gather, r4d_rad_moe_gather_scratch, nullptr, nullptr, r4d_shape_moe_gather),
+    R4D_PRIO_ONLY, cMoeGather, ROW(tMoeGather), nullptr, nullptr, nullptr, r4d_rad_moe_gather, r4d_rad_moe_gather_scratch, nullptr, nullptr, r4d_shape_moe_gather),
 
-ROW_DEV_NOTUNE("moe_gather_inv_bf16", "moe_gather_inv", "moe",
+ROW_DEV("moe_gather_inv_bf16", "moe_gather_inv", "moe",
     "moe_gather over the slot table moe_scatter_inv wrote: no prepass and no scan of the sort",
     "any M and n; the decode kernel up to 512 slots, the prefill forms above, as moe_gather",
     "bf16 in and out, f32 or bf16 routing weights",
-    R4D_PRIO_ONLY, cMoeGather, r4d_rad_moe_gather_inv, nullptr, nullptr, nullptr, r4d_shape_moe_gather_inv),
+    R4D_PRIO_ONLY, cMoeGather, ROW(tMoeGather), nullptr, nullptr, nullptr, r4d_rad_moe_gather_inv, nullptr, nullptr, nullptr, r4d_shape_moe_gather_inv),
+
+ROW_DEV("moe_gather_inv_i8g", "moe_gather_inv_i8g", "moe",
+    "moe_gather_inv, also writing the sum's rotated int8 codes and their scales: the quantiser of the row folded into the launch that sums it",
+    "moe_gather_inv's two 256-column-wave forms, with top_k = 16, n a whole number of waves and four-byte-aligned codes; the codes are the standalone quantiser's bytes",
+    "bf16 in, f32 or bf16 routing weights, int8 codes + f32 scales out",
+    R4D_PRIO_ONLY, cMoeGatherQ8, ROW(tMoeGather), nullptr, nullptr, nullptr, r4d_rad_moe_gather_inv_i8g, nullptr, nullptr, nullptr, r4d_shape_moe_gather_inv_i8g),
 
 /* ------------------------------------------------- quantisation, norms and the fusions ------ */
 
@@ -6107,7 +6123,7 @@ extern "C" int rad_kernel_chain(int i) {
          * delta net's convolution and recurrent update as two ops (the plain-bf16 plugins) have
          * no chained form: tried, Qwen3.5-0.8B's step gained 1.5% and Qwen3.8-27B's as bf16
          * lost 2.5% (47.4 to 48.6 ms), its long bf16 GEMMs slowed by what launches ahead. */
-        "moe_gather_bf16", "moe_gather_inv_bf16",
+        "moe_gather_bf16", "moe_gather_inv_bf16", "moe_gather_inv_i8g",
         /* a DFlash2 drafter's block: its windowed attention and merge at head_dim 128 and four
          * query heads a KV head, and the int8 cache's store */
         "attn_decode_h128_gqa4_i8", "attn_decode_h128_gqa4_bf16kv",

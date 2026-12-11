@@ -125,7 +125,7 @@ __device__ __forceinline__ uint32_t lmqa_i8x2_bf16(uint32_t w) {
 }
 
 template <class Src, int HEADS, int ROPE, int SINK /* 0 none, 1 f32, 2 bf16 */,
-          bool I8_KV = false>
+          bool I8_KV = false, bool RAW_I8 = false>
 __global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma(typename Src::Meta M) {
     using G = Geo<HEADS, ROPE>;
     constexpr int kWaves = G::kWaves, kThreads = G::kThreads;
@@ -218,6 +218,9 @@ __global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma(typename 
                     } else if (ch == 0) {
                         ksb = vsb = 0.0f;
                     }
+                } else if constexpr (RAW_I8) {
+                    oka[j] = k < total && src.load8(M, k, ch, pa[j]);
+                    okb[j] = (k + 1) < total && src.load8(M, k + 1, ch, pb[j]);
                 } else {
                     const uint16_t* ra = k < total ? (const uint16_t*)src.key(M, k) : nullptr;
                     const uint16_t* rb = k + 1 < total ? (const uint16_t*)src.key(M, k + 1) : nullptr;

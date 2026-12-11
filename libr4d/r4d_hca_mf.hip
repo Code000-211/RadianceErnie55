@@ -155,13 +155,13 @@ __device__ __forceinline__ void load4_bf16_f32(const uint16_t* __restrict__ p, f
 /* 3-Stage Fused Kernel: RMSNorm(512) -> GPT-J YaRN RoPE([448, 512)) -> Paged KV Store BF16.
  * 1 wave (32 lanes) per token, 8 tokens per CTA: 2 x uint4 coalesced loads/stores, zero LDS,
  * zero barriers, parallel 32-lane sincosf + __shfl broadcast to lanes 28..31. */
-template <bool WF32, class CH = R4dUnchained>
+template <bool WF32, class CH = R4dUnchained, bool KV_I8 = false>
 __global__ __launch_bounds__(256) void radmath_hca_kv_norm_rope_store_kernel(
     const uint16_t* __restrict__ kv_tmp,
     const void* __restrict__ w_norm,
     const int32_t* __restrict__ pos,
     const int32_t* __restrict__ slot_mapping,
-    uint16_t* __restrict__ kv_cache,
+    void* __restrict__ kv_cache,
     uint32_t M,
     uint32_t kv_ld,
     long pos_stride,
@@ -223,9 +223,43 @@ __global__ __launch_bounds__(256) void radmath_hca_kv_norm_rope_store_kernel(
         if (s >= 0 && (uint32_t)s / block_size < n_blocks) {
             const uint32_t blk = (uint32_t)s / block_size;
             const uint32_t off = (uint32_t)s % block_size;
-            uint16_t* __restrict__ dst =
-                kv_cache + ((size_t)blk * block_size + (size_t)off) * 512u + c0;
-            store16_bf16(dst, b);
+            if constexpr (KV_I8) {
+                float bf[16];
+                float am = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    bf[j] = bf16_to_f32(b[j]);
+                    am = fmaxf(am, fabsf(bf[j]));
+                }
+                am = r4d_xor_max<16>(am);
+                const __fp16 s16 = (__fp16)fminf(am / 127.0f, 515.0f);
+                const float sc = (float)s16;
+                uint32_t out4[4] = {};
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    uint32_t w = 0;
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const float vq = sc > 0.0f ? rintf(bf[4 * q + e] / sc) : 0.0f;
+                        const int8_t code = (int8_t)(int)fminf(fmaxf(vq, -127.0f), 127.0f);
+                        w |= ((uint32_t)(uint8_t)code) << (8 * e);
+                    }
+                    out4[q] = w;
+                }
+                uint8_t* __restrict__ dst8 =
+                    (uint8_t*)kv_cache + ((size_t)blk * block_size + (size_t)off) * 516u;
+                uint32_t* __restrict__ dst32 = (uint32_t*)(dst8 + c0);
+                dst32[0] = out4[0];
+                dst32[1] = out4[1];
+                dst32[2] = out4[2];
+                dst32[3] = out4[3];
+                if (lane == 0u)  *(uint16_t*)(dst8 + 512) = __builtin_bit_cast(uint16_t, s16);
+                if (lane == 16u) *(uint16_t*)(dst8 + 514) = __builtin_bit_cast(uint16_t, s16);
+            } else {
+                uint16_t* __restrict__ dst =
+                    (uint16_t*)kv_cache + ((size_t)blk * block_size + (size_t)off) * 512u + c0;
+                store16_bf16(dst, b);
+            }
         }
     }
     if constexpr (CH::on) r4d_chain_done();
@@ -885,7 +919,8 @@ extern "C" int r4d_rad_hca_kv_norm_rope_store(const RadArgs* a, RadStream s) {
     const RadTensor* sm     = r4d_opt(a, 3);
     const RadTensor* kv     = r4d_opt(a, 4);
     if (!kv_tmp || !w_norm || !pos || !sm || !kv) return R4D_NO(RAD_E_INVAL);
-    if (!is_bf16(kv_tmp) || !is_bf16(kv) || !is_i32(sm) || !is_i32(pos) ||
+    const bool kv_i8 = kv->dtype == (uint32_t)RAD_I8;
+    if (!is_bf16(kv_tmp) || (!is_bf16(kv) && !kv_i8) || !is_i32(sm) || !is_i32(pos) ||
         (!is_f32(w_norm) && !is_bf16(w_norm)))
         return R4D_NO(RAD_E_DTYPE);
     const long n  = (long)r4d_geti_or(a, "n", 512);
@@ -896,8 +931,9 @@ extern "C" int r4d_rad_hca_kv_norm_rope_store(const RadArgs* a, RadStream s) {
     if (!parse_inner_contig_bf16(kv_tmp, M, 512, &kv_ld)) return R4D_NO(RAD_E_SHAPE);
     if ((long)r4d_numel(w_norm) < 512 || !r4d_contig(w_norm) || !r4d_contig(sm) || !r4d_contig(kv))
         return R4D_NO(RAD_E_STRIDE);
-    if (kv->rank != 4 || kv->shape[1] != 1 || kv->shape[2] != bs || kv->shape[3] != 512)
+    if (kv->rank != 4 || kv->shape[1] != 1 || kv->shape[2] != bs || kv->shape[3] != (kv_i8 ? 516 : 512))
         return R4D_NO(RAD_E_SHAPE);
+    if (kv_i8 && ((uintptr_t)kv->data & 3u) != 0) return R4D_NO(RAD_E_ALIGN);
     const long Mp = pos->rank >= 2 ? (long)pos->shape[1] : (long)r4d_numel(pos);
     if (Mp < M) return R4D_NO(RAD_E_SHAPE);
     const long pos_s   = pos->rank >= 2 ? (long)pos->stride[1] : (long)pos->stride[0];
@@ -909,26 +945,20 @@ extern "C" int r4d_rad_hca_kv_norm_rope_store(const RadArgs* a, RadStream s) {
     const bool wf32    = is_f32(w_norm);
     const bool chain   = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
     const dim3 grid((uint32_t)((M + 7) / 8));
-    if (wf32) {
-        return chain
-            ? R4D_EMIT(s, (radmath_hca_kv_norm_rope_store_kernel<true, r4dchain>), grid, dim3(256), 0,
-                       (const uint16_t*)kv_tmp->data, w_norm->data, (const int32_t*)pos->data,
-                       (const int32_t*)sm->data, (uint16_t*)kv->data, (uint32_t)M, (uint32_t)kv_ld,
-                       pos_s, (uint32_t)bs, (uint32_t)kv->shape[0], eps, theta, rscale, yarn)
-            : R4D_EMIT(s, (radmath_hca_kv_norm_rope_store_kernel<true, R4dUnchained>), grid, dim3(256), 0,
-                       (const uint16_t*)kv_tmp->data, w_norm->data, (const int32_t*)pos->data,
-                       (const int32_t*)sm->data, (uint16_t*)kv->data, (uint32_t)M, (uint32_t)kv_ld,
-                       pos_s, (uint32_t)bs, (uint32_t)kv->shape[0], eps, theta, rscale, yarn);
-    }
-    return chain
-        ? R4D_EMIT(s, (radmath_hca_kv_norm_rope_store_kernel<false, r4dchain>), grid, dim3(256), 0,
-                   (const uint16_t*)kv_tmp->data, w_norm->data, (const int32_t*)pos->data,
-                   (const int32_t*)sm->data, (uint16_t*)kv->data, (uint32_t)M, (uint32_t)kv_ld,
-                   pos_s, (uint32_t)bs, (uint32_t)kv->shape[0], eps, theta, rscale, yarn)
-        : R4D_EMIT(s, (radmath_hca_kv_norm_rope_store_kernel<false, R4dUnchained>), grid, dim3(256), 0,
-                   (const uint16_t*)kv_tmp->data, w_norm->data, (const int32_t*)pos->data,
-                   (const int32_t*)sm->data, (uint16_t*)kv->data, (uint32_t)M, (uint32_t)kv_ld,
-                   pos_s, (uint32_t)bs, (uint32_t)kv->shape[0], eps, theta, rscale, yarn);
+    auto emit_kn = [&](auto wf, auto ch, auto ki8) {
+        constexpr bool WF = decltype(wf)::value, KI8 = decltype(ki8)::value;
+        using CH = decltype(ch);
+        return R4D_EMIT(s, (radmath_hca_kv_norm_rope_store_kernel<WF, CH, KI8>), grid, dim3(256), 0,
+                        (const uint16_t*)kv_tmp->data, w_norm->data, (const int32_t*)pos->data,
+                        (const int32_t*)sm->data, kv->data, (uint32_t)M, (uint32_t)kv_ld,
+                        pos_s, (uint32_t)bs, (uint32_t)kv->shape[0], eps, theta, rscale, yarn);
+    };
+    auto emit_wf = [&](auto ch, auto ki8) {
+        return wf32 ? emit_kn(std::true_type{}, ch, ki8) : emit_kn(std::false_type{}, ch, ki8);
+    };
+    if (kv_i8)
+        return chain ? emit_wf(r4dchain{}, std::true_type{}) : emit_wf(R4dUnchained{}, std::true_type{});
+    return chain ? emit_wf(r4dchain{}, std::false_type{}) : emit_wf(R4dUnchained{}, std::false_type{});
 }
 
 extern "C" int r4d_rad_hca_q_norm_rope(const RadArgs* a, RadStream s) {

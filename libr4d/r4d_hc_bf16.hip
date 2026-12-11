@@ -379,9 +379,17 @@ __device__ __forceinline__ float wave_sum(float v) { return r4d_wave_sum(v); }
  * K loop cannot stay in flight across it, so a software-pipelined loop runs as serially as the
  * plain one. Where a barrier guards only LDS tiles, this one leaves global loads in flight. */
 __device__ __forceinline__ void hc_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    // On gfx1201, LLVM omits s_wait_dscnt 0 for a local-only fence; emit it explicitly so LDS stores land before barrier.
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+#if defined(__GFX12__)
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+#endif
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
 }
 
 /* ============================================================== hc_enter

@@ -342,7 +342,9 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
     if (ratio > 0 && (!comp_kv || !comp_bt)) return RAD_E_INVAL;
     const bool comp = ratio > 0;
 
-    if (!is_fdt(q->dtype) || (comp && comp_kv->dtype != q->dtype) || raw_kv->dtype != q->dtype ||
+    const bool raw_i8 = raw_kv->dtype == (uint32_t)RAD_I8;
+    if (!is_fdt(q->dtype) || (comp && comp_kv->dtype != q->dtype) ||
+        (!raw_i8 && raw_kv->dtype != q->dtype) ||
         out->dtype != q->dtype || !is_fdt(sinks->dtype))
         return RAD_E_DTYPE;
     if ((comp && !is_idt(comp_bt->dtype)) || !is_idt(raw_bt->dtype) ||
@@ -371,9 +373,10 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
     if (comp && !parse_inner_contig(comp_kv, 1, D, &comp_ps)) return RAD_E_SHAPE;
     const int64_t comp_pages = comp ? comp_kv->shape[0] : 0;
 
+    const int64_t min_raw_d = raw_i8 ? (D + 4) : D;
     if (raw_kv->rank != 4 || raw_kv->shape[0] < 1 || raw_kv->shape[1] != 1 ||
-        raw_kv->shape[2] != bs || raw_kv->shape[3] < D ||
-        raw_kv->stride[3] != 1 || raw_kv->stride[2] < D ||
+        raw_kv->shape[2] != bs || raw_kv->shape[3] < min_raw_d ||
+        raw_kv->stride[3] != 1 || raw_kv->stride[2] < min_raw_d ||
         raw_kv->stride[0] < bs * raw_kv->stride[2])
         return RAD_E_SHAPE;
     const int64_t raw_pages = raw_kv->shape[0];
@@ -458,13 +461,20 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
         }
         const size_t n_comp_vis = kv_off.size();
 
+        auto raw_at = [&](int64_t kb, int64_t d) {
+            if (!raw_i8) return ldt(raw_kv, kb + d);
+            const uint8_t* row = (const uint8_t*)raw_kv->data + kb;
+            uint16_t sh = 0;
+            std::memcpy(&sh, row + D + (d >= D / 2 ? 2 : 0), 2);
+            return (float)((const int8_t*)row)[d] * f16_to_f32(sh);
+        };
         for (int64_t t = w_lo; t < w_hi; ++t) {
             const int64_t j = t - first;
             const int64_t p = ld_int(raw_bt->dtype, raw_bt->data, s * rbt_rs + (j / bs) * rbt_cs);
             if (p < 0 || p >= raw_pages) continue;
             const int64_t kb = p * raw_ps + (j % bs) * raw_ts;
             float dot = 0.0f;
-            for (int64_t d = 0; d < D; ++d) dot += qv[(size_t)d] * ldt(raw_kv, kb + d);
+            for (int64_t d = 0; d < D; ++d) dot += qv[(size_t)d] * raw_at(kb, d);
             const float sc = dot * scale;
             if (sc > mx) mx = sc;
             kv_off.push_back(kb);
@@ -490,7 +500,7 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
             const float w = ref_exp(scores[k] - mx);
             den += w;
             const int64_t kb = kv_off[k];
-            for (int64_t d = 0; d < D; ++d) acc[(size_t)d] += w * ldt(raw_kv, kb + d);
+            for (int64_t d = 0; d < D; ++d) acc[(size_t)d] += w * raw_at(kb, d);
         }
         const float inv_den = 1.0f / den;
         for (int64_t d = 0; d < D; ++d)

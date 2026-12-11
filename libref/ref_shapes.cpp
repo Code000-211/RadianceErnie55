@@ -1318,6 +1318,13 @@ SHAPE_FN(gated_had_quant_i8) {
         .finish("gated_had_quant_i8", operand, out);
 }
 
+SHAPE_FN(gated_had_quant_i8g) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), ng = scale_groups(n, G("group"));
+    return Opd().t(D, { M, 2 * n }).i8({ M, n }).f32({ M, ng }).bf16({ M, n })
+        .finish("gated_had_quant_i8g", operand, out);
+}
+
 SHAPE_FN(dequant) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), n = G("n"), ng = scale_groups(n, G("group"));
@@ -2262,6 +2269,24 @@ SHAPE_FN(moe_gather) {
      * [0, M*top_k), as moe_scatter produces. */
     o.idx_u({ M * k }, M * k).t(D, { M, n }).t(D, { M }).t(D, { M, n });
     return o.finish("moe_gather", operand, out);
+}
+
+SHAPE_FN(moe_gather_inv) {
+    const int64_t M = G("M"), n = G("n"), k = G("top_k");
+    if (M <= 0 || n <= 0 || k <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M * k, n }).t(D, { M, k })
+        .idx_u({ M * k }, M * k).t(D, { M, n }).t(D, { M }).t(D, { M, n })
+        .finish("moe_gather_inv", operand, out);
+}
+
+SHAPE_FN(moe_gather_inv_i8g) {
+    const int64_t M = G("M"), n = G("n"), k = G("top_k"), g = G("group");
+    if (M <= 0 || n <= 0 || k <= 0 || g <= 0 || n % g != 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M * k, n }).t(D, { M, k })
+        .idx_u({ M * k }, M * k).i8({ M, n }).f32({ M, n / g }).t(D, { M, n })
+        .finish("moe_gather_inv_i8g", operand, out);
 }
 
 SHAPE_FN(row_topk) {
