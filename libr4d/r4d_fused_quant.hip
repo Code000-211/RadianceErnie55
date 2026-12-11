@@ -274,6 +274,17 @@ __global__ __launch_bounds__(THR) void r4dchain_rmsnorm_quant(R4D_RQ_PARAMS) {
 // SUB 2 (rotated int8 only) is IQ8R's 256-wide group, as in norm_quant_row.
 // The body of gated_quant_fp8_kernel and of its chained form r4dchain_gated_quant; no block returns
 // early.
+__device__ __forceinline__ float r4d_fast_tanh_f32(float x) {
+    const float ax = fabsf(x);
+    if (ax >= 9.0f) return copysignf(1.0f, x);
+    if (ax < 0.25f) {
+        const float x2 = x * x;
+        return x * (1.0f - x2 * (0.3333333432674408f - x2 * (0.13333334028720856f - 0.05396825447678566f * x2)));
+    }
+    const float e = exp2f(-2.0f * ax * 1.4426950408889634f);
+    return copysignf((1.0f - e) / (1.0f + e), x);
+}
+
 #define R4D_GQ_PARAMS const uint16_t* __restrict__ gu, uint16_t* __restrict__ y,                 \
     uint8_t* __restrict__ q, float* __restrict__ s, uint32_t n, uint32_t nkb, uint32_t gu_ld,     \
     uint32_t y_ld, uint32_t q_ld, uint32_t s_ld, float gcap, float ucap
@@ -284,6 +295,10 @@ __device__ __forceinline__ void gated_quant_fp8_body(R4D_GQ_PARAMS) {
     const uint16_t* __restrict__ gr = gu + (size_t)row * gu_ld;
     uint16_t* __restrict__ yr = y ? y + (size_t)row * y_ld : nullptr;
     uint8_t*  __restrict__ qr = q + (size_t)row * q_ld;
+    const bool vec_al = (((uintptr_t)gr & 7u) == 0u) && ((n & 3u) == 0u);
+    const bool y_vec_al = yr && (((uintptr_t)yr & 7u) == 0u);
+    const float inv_gcap = gcap > 0.0f ? (1.0f / gcap) : 0.0f;
+    const float inv_ucap = ucap > 0.0f ? (1.0f / ucap) : 0.0f;
 
     for (uint32_t kb = wave; kb < nkb; kb += blockDim.x / kWave) {
         float v[SUB][4];
@@ -296,28 +311,50 @@ __device__ __forceinline__ void gated_quant_fp8_body(R4D_GQ_PARAMS) {
             // One branch for all four columns; see norm_quant_row.
             if (c0[b] < n) {
                 uint16_t gb[4], ub[4];
+                if (vec_al) {
+                    const uint2 gv = *reinterpret_cast<const uint2*>(gr + c0[b]);
+                    const uint2 uv = *reinterpret_cast<const uint2*>(gr + n + c0[b]);
+                    gb[0] = (uint16_t)gv.x; gb[1] = (uint16_t)(gv.x >> 16);
+                    gb[2] = (uint16_t)gv.y; gb[3] = (uint16_t)(gv.y >> 16);
+                    ub[0] = (uint16_t)uv.x; ub[1] = (uint16_t)(uv.x >> 16);
+                    ub[2] = (uint16_t)uv.y; ub[3] = (uint16_t)(uv.y >> 16);
+                } else {
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    gb[j] = gr[c0[b] + j];
-                    ub[j] = gr[n + c0[b] + j];
+                    for (int j = 0; j < 4; ++j) {
+                        gb[j] = gr[c0[b] + j];
+                        ub[j] = gr[n + c0[b] + j];
+                    }
                 }
+                uint16_t ho[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const float g = bf2f(gb[j]);
                     uint16_t h;
                     if constexpr (ACT == 3) {
-                        /* SiTU (expf, not __expf, matching situ_mul): capped gate * sigmoid(gate) *
-                         * capped up, one bf16 rounding before Hadamard/quantisation. */
-                        const float ga = gcap > 0.0f ? gcap * tanhf(g / gcap) : g;
+                        /* SiTU: capped gate * sigmoid(gate) * capped up, one bf16 rounding before
+                         * Hadamard/quantisation. */
+                        const float ga = gcap > 0.0f ? gcap * r4d_fast_tanh_f32(g * inv_gcap) : g;
                         const float uv = bf2f(ub[j]);
-                        const float ua = ucap > 0.0f ? ucap * tanhf(uv / ucap) : uv;
-                        h = f2bf(ga * (1.0f / (1.0f + expf(-g))) * ua);
+                        const float ua = ucap > 0.0f ? ucap * r4d_fast_tanh_f32(uv * inv_ucap) : uv;
+                        const float sig = 1.0f / (1.0f + exp2f(-g * 1.4426950408889634f));
+                        h = f2bf(ga * sig * ua);
                     } else {
                         const float a = ACT == 0 ? g / (1.0f + expf(-g)) : 1.0f / (1.0f + expf(-g));
                         h = f2bf(a * bf2f(ub[j]));
                     }
-                    if (yr) yr[c0[b] + j] = h;
+                    ho[j] = h;
                     v[b][j] = bf2f(h);
+                }
+                if (yr) {
+                    if (y_vec_al) {
+                        *reinterpret_cast<uint2*>(yr + c0[b]) = uint2{
+                            (uint32_t)ho[0] | ((uint32_t)ho[1] << 16),
+                            (uint32_t)ho[2] | ((uint32_t)ho[3] << 16)
+                        };
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) yr[c0[b] + j] = ho[j];
+                    }
                 }
             }
             // The rotated launcher requires n % 128 == 0, so no rotated group contains padding.
