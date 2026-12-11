@@ -39,6 +39,8 @@
 #include <type_traits>
 #include "r4d_gdn_args.h"
 #include "r4d_dflash_conv_body.h"   // r4d_bf2f, r4d_u16, r4d_u32x4, R4dV8
+#include "r4d_chain.h"
+#include "r4d_emit.h"
 #include "r4d_plugin.h"
 
 namespace {
@@ -85,7 +87,7 @@ constexpr int kStagePitch = kStageElems / 2 + 1;      // dwords a row in LDS (33
 constexpr int kStagePieces = kWalkThreads * kStageElems / 8 / kWalkThreads;   // 16-byte pieces a thread a chunk (8)
 constexpr int kStageMaxRank = 256;                    // form 1's predecessor rows in LDS (8 KB): more LDS, fewer waves
 
-template <bool STAGED, bool HAS_MM>
+template <bool STAGED, bool HAS_MM, class CH = R4dUnchained>
 __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
     const float* __restrict__ logits, long lpitch, const int* __restrict__ anchor, long astride,
     const unsigned long long* __restrict__ prev, long ppitch, int world,
@@ -93,6 +95,7 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
     unsigned long long* __restrict__ keys, long kpitch, int* __restrict__ tokens, long tpitch,
     int S, int step, int steps, int R, int V, int N, int voff, int succ_voff,
     const void* __restrict__ mm_r, unsigned mm_r_dt, const void* __restrict__ mm_t, unsigned mm_t_dt) {
+    if constexpr (CH::on) r4d_chain_wait();
     __shared__ float su[kWalkSeqs * (STAGED ? kStageMaxRank : kWalkMaxRank)];
     __shared__ int sprev[kWalkSeqs];
     __shared__ unsigned long long sbest[kWalkSeqs * kWalkWaves];
@@ -232,6 +235,7 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
         }
         __syncthreads();   // sprev / su / sbest are the next pass's
     }
+    if constexpr (CH::on) r4d_chain_done();
 }
 
 }  // namespace
@@ -307,22 +311,24 @@ extern "C" int r4d_rad_dspark_walk_step(const RadArgs* a, RadStream stream) {
     /* form 1 holds the predecessor rows of a rank up to 256 (DeepSeek-V4.1's); past it form 0 runs, the same bits */
     const bool staged = form == 1 && R <= kStageMaxRank;
     const bool has_mm = mm_r != nullptr && step < steps;
-    auto launch = [&](auto st_tag, auto mm_tag) {
+    const bool chain  = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(S);
+    auto launch = [&](auto st_tag, auto mm_tag) -> int {
         constexpr bool ST = decltype(st_tag)::value;
         constexpr bool MM = decltype(mm_tag)::value;
-        hipLaunchKernelGGL((dspark_walk_step_kernel<ST, MM>), dim3(blocks), dim3(kWalkThreads), 0, (hipStream_t)stream,
-                           lg, (long)lpitch, (const int*)anchor->data, (long)astride, pv, (long)ppitch, (int)world,
-                           (const r4d_u16*)pred->data, (const r4d_u16*)succ->data, ks, (long)kpitch,
-                           (int*)tokens->data, (long)tpitch, (int)S, (int)step, (int)steps, (int)R, (int)V, (int)N,
-                           (int)voff, succ_voff, mm_r ? mm_r->data : nullptr, mm_r ? mm_r->dtype : 0u,
-                           mm_t ? mm_t->data : nullptr, mm_t ? mm_t->dtype : 0u);
+        return chain
+            ? R4D_EMIT(stream, (dspark_walk_step_kernel<ST, MM, r4dchain>), dim3(blocks), dim3(kWalkThreads), 0,
+                       lg, (long)lpitch, (const int*)anchor->data, (long)astride, pv, (long)ppitch, (int)world,
+                       (const r4d_u16*)pred->data, (const r4d_u16*)succ->data, ks, (long)kpitch,
+                       (int*)tokens->data, (long)tpitch, (int)S, (int)step, (int)steps, (int)R, (int)V, (int)N,
+                       (int)voff, succ_voff, mm_r ? mm_r->data : nullptr, mm_r ? mm_r->dtype : 0u,
+                       mm_t ? mm_t->data : nullptr, mm_t ? mm_t->dtype : 0u)
+            : R4D_EMIT(stream, (dspark_walk_step_kernel<ST, MM, R4dUnchained>), dim3(blocks), dim3(kWalkThreads), 0,
+                       lg, (long)lpitch, (const int*)anchor->data, (long)astride, pv, (long)ppitch, (int)world,
+                       (const r4d_u16*)pred->data, (const r4d_u16*)succ->data, ks, (long)kpitch,
+                       (int*)tokens->data, (long)tpitch, (int)S, (int)step, (int)steps, (int)R, (int)V, (int)N,
+                       (int)voff, succ_voff, mm_r ? mm_r->data : nullptr, mm_r ? mm_r->dtype : 0u,
+                       mm_t ? mm_t->data : nullptr, mm_t ? mm_t->dtype : 0u);
     };
-    if (staged) {
-        if (has_mm) launch(std::true_type{}, std::true_type{});
-        else        launch(std::true_type{}, std::false_type{});
-    } else {
-        if (has_mm) launch(std::false_type{}, std::true_type{});
-        else        launch(std::false_type{}, std::false_type{});
-    }
-    return R4D_RAW((int)hipGetLastError());
+    if (staged) return has_mm ? launch(std::true_type{}, std::true_type{}) : launch(std::true_type{}, std::false_type{});
+    return has_mm ? launch(std::false_type{}, std::true_type{}) : launch(std::false_type{}, std::false_type{});
 }

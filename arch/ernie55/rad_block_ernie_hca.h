@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 namespace rad {
@@ -143,6 +144,10 @@ struct ErnieHca {
     rad_op op_kv_norm_rope_store = 0;
     rad_op op_irope_vha_partial = 0, op_irope_vha_partial_1 = 0;
     rad_op op_vha_finish_hq = 0, op_vha_finish_hq_1 = 0;
+    static constexpr int64_t kMultiMaxM = 32;
+    rad_op op_qkv_multi = 0;
+    bool   qkv_multi_has_comp = false;
+    rad_op op_wo_multi[kOGroups / 2]{};
     bool   wo_bf16 = false;
     rad_op op_wo_q = 0, op_gate_hq_all = 0;
     rad_op op_act_mul[kOGroups]{};
@@ -443,6 +448,27 @@ struct ErnieHca {
                                      RAD_SHARD_NONE, wg,
                                      { nm.ckpt("%s.linear_kv_proj.weight", ckpt_attn) },
                                      w.in, w.kv_tmp));
+        const bool multi_ok = []() {
+            const char* e = std::getenv("RADIANCE_ERNIE_MULTI_GEMM");
+            return !(e && e[0] == '0');
+        }();
+        qkv_multi_has_comp = false;
+        if (multi_ok && !c.calib_skip_kv_store && w.in.q8_fed && w.in.q8_rot &&
+            w.in.g8 == RAD_I8_GROUP_WIDE &&
+            q_down.i8_rot && !q_down.iqr && !q_down.op_q && !q_down.viewed &&
+            kv_proj.i8_rot && !kv_proj.iqr && !kv_proj.op_q && !kv_proj.viewed &&
+            rad_op_declared(b, "gemm_nt_q_multi")) {
+            const int64_t m_hi = std::min<int64_t>(T, kMultiMaxM);
+            const rad_op o = RAD_OP_OPT(
+                b, "gemm_nt_q_multi",
+                RAD_PARAMS(RAD_RANGE("M", 1, m_hi), RAD_INT("K", kEmbd),
+                           RAD_INT("group", RAD_I8_GROUP_WIDE), RAD_STR("dtype", "i8a8h"),
+                           RAD_INT("N0", kQLora), RAD_INT("N1", kHeadDim),
+                           RAD_INT("src0", 0), RAD_INT("src1", 0)),
+                RAD_WEIGHTS(q_down.w, q_down.ws, kv_proj.w, kv_proj.ws));
+            if (o && rad_op_resolved(b, o))
+                op_qkv_multi = rw(b, o, { w.in.q8, w.in.s8 }, { w.q_a_raw, w.kv_tmp });
+        }
         const char* kv_norm_nm = nm.f("blk.%d.attn_kv_norm.weight", l);
         RAD_ARCH_TRY(map_copy(b, kv_norm_nm, nm.ckpt("%s.kv_layernorm.weight", ckpt_attn)));
         w_kv_norm = decl_w(b, kv_norm_nm, RAD_F32, { kHeadDim }, RAD_ACCESS_PER_TOKEN,
@@ -806,6 +832,27 @@ struct ErnieHca {
                 if (!op_act_mul[i]) return RAD_E_INVAL;
             }
         }
+        if (multi_ok && wo_i8 && w.o_mix_act.q8_fed && w.o_mix_act.q8_rot &&
+            w.o_mix_act.g8 == RAD_I8_GROUP_WIDE && og_count >= 2 && (og_count % 2) == 0 &&
+            rad_op_declared(b, "gemm_nt_q_multi")) {
+            const int64_t m_hi = std::min<int64_t>(T, kMultiMaxM);
+            for (int p = 0; p < og_count / 2; ++p) {
+                const LinearQ& w0 = wo_a[2 * p];
+                const LinearQ& w1 = wo_a[2 * p + 1];
+                if (w0.i8_rot && !w0.iqr && !w0.op_q && !w0.viewed &&
+                    w1.i8_rot && !w1.iqr && !w1.op_q && !w1.viewed) {
+                    const rad_op o = RAD_OP_OPT(
+                        b, "gemm_nt_q_multi",
+                        RAD_PARAMS(RAD_RANGE("M", 1, m_hi), RAD_INT("K", kOGroupIn),
+                                   RAD_INT("group", RAD_I8_GROUP_WIDE), RAD_STR("dtype", "i8a8h"),
+                                   RAD_INT("N0", kOGroupOut), RAD_INT("N1", kOGroupOut),
+                                   RAD_INT("src0", 0), RAD_INT("src1", 1)),
+                        RAD_WEIGHTS(w0.w, w0.ws, w1.w, w1.ws));
+                    if (o && rad_op_resolved(b, o))
+                        op_wo_multi[p] = rw(b, o, { w.o_mix_act.cq(), w.o_mix_act.cs() }, { w.wo_tmp });
+                }
+            }
+        }
         if (use_gate_hq) {
             const auto mk_ghq = [&](bool with_x) {
                 const rad_op h = og_count > 1
@@ -840,7 +887,7 @@ struct ErnieHca {
      * positions -> the raw group's store. step() runs it between the query path and the
      * attention; a block drafter's context pass runs it over the features it projected into
      * Wire::in. */
-    void store_kv(RadCtx* ctx, const RadBatch* batch) const {
+    void store_kv(RadCtx* ctx, const RadBatch* batch, bool skip_proj = false) const {
         if (attn_zero || !ctx || !batch || batch->n_tok < 1) return;
         const int64_t T = batch->n_tok;
         const auto* rawb = kv_batch(batch, caches.raw);
@@ -848,7 +895,7 @@ struct ErnieHca {
             rad_step_fail(ctx, "ernie_hca: missing raw KV batch or positions");
             return;
         }
-        kv_proj.step(ctx, w.in, w.kv_tmp, T);
+        if (!skip_proj) kv_proj.step(ctx, w.in, w.kv_tmp, T);
         if (op_kv_norm_rope_store) {
             RAD_ISSUE_N(ctx, op_kv_norm_rope_store, T,
                         brows(w.kv_tmp, T), RAD_W(w_kv_norm), rope_pos1(batch, T),
@@ -898,7 +945,19 @@ struct ErnieHca {
         const rad_buf omix_b = use_alias ? w.o_mix_1 : w.o_mix;
 
         /* Query projection + norm + RoPE */
-        q_down.step(ctx, w.in, w.q_a_raw, T);
+        const bool qkv_fused = !c.calib_skip_kv_store && op_qkv_multi && T <= kMultiMaxM;
+        if (qkv_fused) {
+            RAD_ISSUE_N(ctx, op_qkv_multi, T,
+                        brows(w.in.q8, T), brows(w.in.s8, T),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        RAD_W(q_down.w), RAD_W(q_down.ws),
+                        RAD_W(kv_proj.w), RAD_W(kv_proj.ws),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        brows(w.q_a_raw, T), brows(w.kv_tmp, T),
+                        RAD_NONE, RAD_NONE, RAD_NONE);
+        } else {
+            q_down.step(ctx, w.in, w.q_a_raw, T);
+        }
         q_nq.step(ctx, T, w_q_norm, w.q_a_raw, w.c_q);
         (use_alias ? q_up_1 : q_up).step(ctx, w.c_q, q_raw_b, T);
         if (const rad_op qnr = use_alias ? op_q_norm_rope_1 : op_q_norm_rope) {
@@ -910,7 +969,7 @@ struct ErnieHca {
         }
 
         /* Raw KV projection + norm + RoPE + raw window store */
-        if (!c.calib_skip_kv_store) store_kv(ctx, batch);
+        if (!c.calib_skip_kv_store) store_kv(ctx, batch, qkv_fused);
 
         /* Compressor + HCA attention */
         if (c.ratio > 0) {
@@ -1037,12 +1096,39 @@ struct ErnieHca {
          * og_count GEMMs without an extra copy. */
         const int64_t T0 = T;
         const int64_t ngs_in = kOGroupIn / wg;
-        for (int i = 0; i < og_count; ++i) {
-            RAD_ISSUE_N(ctx, wo_a[i].op, T,
-                        bcol(w.o_mix_act.cq(), (int64_t)i * kOGroupIn, kOGroupIn, T),
-                        bcol(w.o_mix_act.cs(), (int64_t)i * ngs_in, ngs_in, T),
-                        RAD_W(wo_a[i].w), RAD_W(wo_a[i].ws),
-                        brow_slice(w.wo_tmp, i * T0, T, kOGroupOut), RAD_NONE, RAD_NONE);
+        if (T <= kMultiMaxM && og_count >= 2 && (og_count % 2) == 0 && op_wo_multi[0]) {
+            for (int p = 0; p < og_count / 2; ++p) {
+                const int i0 = 2 * p, i1 = 2 * p + 1;
+                if (op_wo_multi[p]) {
+                    RAD_ISSUE_N(ctx, op_wo_multi[p], T,
+                                bcol(w.o_mix_act.cq(), (int64_t)i0 * kOGroupIn, kOGroupIn, T),
+                                bcol(w.o_mix_act.cs(), (int64_t)i0 * ngs_in, ngs_in, T),
+                                bcol(w.o_mix_act.cq(), (int64_t)i1 * kOGroupIn, kOGroupIn, T),
+                                bcol(w.o_mix_act.cs(), (int64_t)i1 * ngs_in, ngs_in, T),
+                                RAD_NONE, RAD_NONE,
+                                RAD_W(wo_a[i0].w), RAD_W(wo_a[i0].ws),
+                                RAD_W(wo_a[i1].w), RAD_W(wo_a[i1].ws),
+                                RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                                brow_slice(w.wo_tmp, i0 * T0, T, kOGroupOut),
+                                brow_slice(w.wo_tmp, i1 * T0, T, kOGroupOut),
+                                RAD_NONE, RAD_NONE, RAD_NONE);
+                } else {
+                    for (int i = i0; i <= i1; ++i)
+                        RAD_ISSUE_N(ctx, wo_a[i].op, T,
+                                    bcol(w.o_mix_act.cq(), (int64_t)i * kOGroupIn, kOGroupIn, T),
+                                    bcol(w.o_mix_act.cs(), (int64_t)i * ngs_in, ngs_in, T),
+                                    RAD_W(wo_a[i].w), RAD_W(wo_a[i].ws),
+                                    brow_slice(w.wo_tmp, i * T0, T, kOGroupOut), RAD_NONE, RAD_NONE);
+                }
+            }
+        } else {
+            for (int i = 0; i < og_count; ++i) {
+                RAD_ISSUE_N(ctx, wo_a[i].op, T,
+                            bcol(w.o_mix_act.cq(), (int64_t)i * kOGroupIn, kOGroupIn, T),
+                            bcol(w.o_mix_act.cs(), (int64_t)i * ngs_in, ngs_in, T),
+                            RAD_W(wo_a[i].w), RAD_W(wo_a[i].ws),
+                            brow_slice(w.wo_tmp, i * T0, T, kOGroupOut), RAD_NONE, RAD_NONE);
+            }
         }
         if (op_gate_hq_all) {
             if (c.calib_gated)

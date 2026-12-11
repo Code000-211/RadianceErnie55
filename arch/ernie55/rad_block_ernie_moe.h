@@ -51,6 +51,7 @@
 #include <arch/rad_glm_tp.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 namespace rad {
@@ -110,6 +111,10 @@ struct ErnieGlu {
     }
     void step(RadCtx* c, int64_t T) const {
         gate_up.step(c, in, gu, T);
+        act.step(c, gu, T);
+        down.step(c, ff, out, T);
+    }
+    void step_after_gu(RadCtx* c, int64_t T) const {
         act.step(c, gu, T);
         down.step(c, ff, out, T);
     }
@@ -256,6 +261,8 @@ struct ErnieMoe {
     int    layer = 0;
     rad_weight w_router = 0, w_router_s = 0, w_bias = 0, w_scale = 0, w_lnorm = 0;
     rad_op op_router = 0, op_router_cast = 0, op_topk = 0, op_topk_scatter = 0, op_add = 0;
+    static constexpr int64_t kMultiMaxM = 32;
+    rad_op op_ffn_multi = 0;
     int64_t topk_scatter_rows = 0;
     bool   router_iq8r = false;
     ErnieGlu      shared{};
@@ -555,6 +562,33 @@ struct ErnieMoe {
                                  { nm.ckpt("%s.fc1_latent_proj.weight", pre) }, w.in, w.lat.x));
         RAD_ARCH_TRY(lat_q.declare(b, g, w.lat, S::kLatent));
 
+        /* Fuse IQ8R ernie_router + shared.gate_up + fc1 into one 3-way multi-GEMM at M <= kMultiMaxM. */
+        {
+            const bool multi_ok = []() {
+                const char* e = std::getenv("RADIANCE_ERNIE_MULTI_GEMM");
+                return !(e && e[0] == '0');
+            }();
+            const LinearQ& sgu = shared.gate_up;
+            if (multi_ok && router_iq8r && w.in.q8_fed && w.in.q8_rot &&
+                w.in.g8 == S::kTrunkGroup &&
+                sgu.i8_rot && !sgu.iqr && !sgu.op_q && !sgu.viewed &&
+                fc1.i8_rot && !fc1.iqr && !fc1.op_q && !fc1.viewed &&
+                rad_op_declared(b, "gemm_nt_q_multi")) {
+                const int64_t m_hi = std::min<int64_t>(g.max_tok, kMultiMaxM);
+                const rad_op o = RAD_OP_OPT(
+                    b, "gemm_nt_q_multi",
+                    RAD_PARAMS(RAD_RANGE("M", 1, m_hi), RAD_INT("K", S::kEmbd),
+                               RAD_INT("group", S::kTrunkGroup), RAD_STR("dtype", "i8a8h"),
+                               RAD_INT("N0", 2 * S::kExperts),
+                               RAD_INT("N1", 2 * shared.n_ff),
+                               RAD_INT("N2", S::kLatent),
+                               RAD_INT("src0", 0), RAD_INT("src1", 0), RAD_INT("src2", 0)),
+                    RAD_WEIGHTS(w_router, w_router_s, sgu.w, sgu.ws, fc1.w, fc1.ws));
+                if (o && rad_op_resolved(b, o))
+                    op_ffn_multi = rw(b, o, { w.in.q8, w.in.s8 }, { w.router_y, w.sgu, w.lat.x });
+            }
+        }
+
         /* ---- The routed experts over the latent. */
         MoeQ::Src ms{};
         fill_moe_src(nm, l, g, cfg, pre, ord, &ms);
@@ -671,23 +705,45 @@ struct ErnieMoe {
         using S = ErnieFfnShape;
         const int64_t T = batch->n_tok;
         const rad_buf r_logits = (router_iq8r && !op_router_cast) ? w.router_y : w.logits;
-        if (router_iq8r) {
-            RAD_ISSUE_N(c, op_router, T, brow_slice(w.in.q8, 0, T, S::kEmbd),
-                        brow_slice(w.in.s8, 0, T, S::kEmbd / w.in.g8), RAD_W(w_router),
-                        RAD_W(w_router_s), brow_slice(w.router_y, 0, T, 2 * S::kExperts),
+        const bool topk_fused = op_topk_scatter && T <= topk_scatter_rows;
+        if (op_ffn_multi && T <= kMultiMaxM) {
+            RAD_ISSUE_N(c, op_ffn_multi, T,
+                        brow_slice(w.in.q8, 0, T, S::kEmbd),
+                        brow_slice(w.in.s8, 0, T, S::kEmbd / w.in.g8),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        RAD_W(w_router), RAD_W(w_router_s),
+                        RAD_W(shared.gate_up.w), RAD_W(shared.gate_up.ws),
+                        RAD_W(fc1.w), RAD_W(fc1.ws),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        brow_slice(w.router_y, 0, T, 2 * S::kExperts),
+                        brow_slice(w.sgu, 0, T, 2 * shared.n_ff),
+                        brow_slice(w.lat.x, 0, T, S::kLatent),
                         RAD_NONE, RAD_NONE);
             if (op_router_cast)
                 RAD_ISSUE_N(c, op_router_cast, T, brows(w.router_y, T), brows(w.logits, T));
+            if (!topk_fused)
+                RAD_ISSUE_N(c, op_topk, T, brows(r_logits, T), RAD_W(w_bias), RAD_W(w_scale),
+                            brows(w.moe.ids, T), brows(w.moe.ew, T));
+            shared.step_after_gu(c, T);
+            lat_q.step(c, T);
         } else {
-            RAD_ISSUE_N(c, op_router, T, brows(w.in.x, T), RAD_W(w_router), brows(w.logits, T));
+            if (router_iq8r) {
+                RAD_ISSUE_N(c, op_router, T, brow_slice(w.in.q8, 0, T, S::kEmbd),
+                            brow_slice(w.in.s8, 0, T, S::kEmbd / w.in.g8), RAD_W(w_router),
+                            RAD_W(w_router_s), brow_slice(w.router_y, 0, T, 2 * S::kExperts),
+                            RAD_NONE, RAD_NONE);
+                if (op_router_cast)
+                    RAD_ISSUE_N(c, op_router_cast, T, brows(w.router_y, T), brows(w.logits, T));
+            } else {
+                RAD_ISSUE_N(c, op_router, T, brows(w.in.x, T), RAD_W(w_router), brows(w.logits, T));
+            }
+            if (!topk_fused)
+                RAD_ISSUE_N(c, op_topk, T, brows(r_logits, T), RAD_W(w_bias), RAD_W(w_scale),
+                            brows(w.moe.ids, T), brows(w.moe.ew, T));
+            shared.step(c, T);
+            fc1.step(c, w.in, w.lat.x, T);
+            lat_q.step(c, T);
         }
-        const bool topk_fused = op_topk_scatter && T <= topk_scatter_rows;
-        if (!topk_fused)
-            RAD_ISSUE_N(c, op_topk, T, brows(r_logits, T), RAD_W(w_bias), RAD_W(w_scale),
-                        brows(w.moe.ids, T), brows(w.moe.ew, T));
-        shared.step(c, T);
-        fc1.step(c, w.in, w.lat.x, T);
-        lat_q.step(c, T);
         if (topk_fused) {
             const RadOperand ecnt = w.moe.ecnt_pitch > 0
                 ? brow_slice(w.moe.ecnt, layer, 1, w.moe.ecnt_pitch)
