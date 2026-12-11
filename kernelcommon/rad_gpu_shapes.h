@@ -987,11 +987,13 @@ extern "C" int RAD_SHAPES_FN(shape_vha_postmix_partial)(const RadParam* p, int n
     const int64_t hd    = pi(p, n_p, "head_dim");
     const int64_t rk    = pi(p, n_p, "rank");
     const uint32_t D    = dt_act(p, n_p, "dtype");
+    const char* pd      = rad_param_gets(p, n_p, "part_dtype", nullptr);
+    const uint32_t PD   = (pd && std::strcmp(pd, "bf16") == 0) ? (uint32_t)RAD_BF16 : (uint32_t)RAD_F32;
     if (M <= 0 || heads <= 0 || hd <= 0 || rk <= 0) return RAD_E_UNSUPPORTED;
     const RadOpdDesc l[] = {
         opd(D, M, heads, hd),
         opd(D, heads, rk),
-        opd((uint32_t)RAD_F32, M, rk, hd),
+        opd(PD, M, rk, hd),
     };
     RAD_SHAPE_PICK(l);
 }
@@ -1003,11 +1005,13 @@ extern "C" int RAD_SHAPES_FN(shape_vha_postmix_finish)(const RadParam* p, int n_
     const int64_t hd    = pi(p, n_p, "head_dim");
     const int64_t rk    = pi(p, n_p, "rank");
     const uint32_t D    = dt_act(p, n_p, "dtype");
+    const char* pd      = rad_param_gets(p, n_p, "part_dtype", nullptr);
+    const uint32_t PD   = (pd && std::strcmp(pd, "bf16") == 0) ? (uint32_t)RAD_BF16 : (uint32_t)RAD_F32;
     if (M <= 0 || heads <= 0 || hd <= 0 || rk <= 0) return RAD_E_UNSUPPORTED;
     const RadOpdDesc l[] = {
         opd(D, M, heads, hd),
         opd(D, heads, rk),
-        opd((uint32_t)RAD_F32, M, rk, hd),
+        opd(PD, M, rk, hd),
         opd(D, M, heads, hd),
     };
     RAD_SHAPE_PICK(l);

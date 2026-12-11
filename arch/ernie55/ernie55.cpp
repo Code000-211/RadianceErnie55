@@ -193,6 +193,7 @@ struct Model {
     bool draft_calib = false;
     bool calib_trunk = false;
     bool pipe_on = false;
+    int64_t last_ckpt_cut = 0;
     int tap_at[ErnieDspark::kTaps] = {};
     rad_buf taps = 0;
     rad_op op_tap[ErnieDspark::kTaps] = {};
@@ -234,19 +235,30 @@ static int stream_buffers(RadBuilder* b, Model& m) {
     m.comb = decl_b(b, nm.f("mix"), RAD_F32, { T, kStreams * kStreams });
     m.act.x = decl_b(b, nm.f("normalized"), RAD_BF16, { T, kEmbd });
     RAD_ARCH_TRY(m.act.declare_trunk(b, nm, g, "normalized", kEmbd));
-    m.final_hidden = decl_b(b, nm.f("final_hidden"), RAD_BF16, { T, kEmbd }, RAD_BUF_PERSIST);
+    const bool shrink_persist = !m.draft_calib && [] {
+        const char* s = std::getenv("RADIANCE_ERNIE_PERSIST_SHRINK");
+        return !s || std::atoi(s) != 0;
+    }();
+    const int fh_kind = shrink_persist ? RAD_BUF_TRANSIENT : RAD_BUF_PERSIST;
+    m.final_hidden = decl_b(b, nm.f("final_hidden"), RAD_BF16, { T, kEmbd }, fh_kind);
     m.logit_input = decl_b(b, nm.f("logit_input"), RAD_BF16, { g.max_logit_rows, kEmbd });
     m.logits = decl_b(b, nm.f("logits"), RAD_F32, { g.max_logit_rows, g.n_vocab });
     if (!m.h0 || !m.h1 || !m.x || !m.y || !m.post || !m.comb || !m.act.x || !m.final_hidden ||
         !m.logit_input || !m.logits)
         return RAD_E_INVAL;
-    /* Written by the trunk step and read by the drafter's passes after it, row for row. */
+    /* Written by the trunk step and read by the drafter's passes after it, row for row.
+     * Must stay RAD_BUF_PERSIST so its offset does not shift across different ArenaLevels
+     * between the trunk verify step (e.g. M=8) and the DSpark context step (M=n_accepted+1). */
     if ((m.draft || m.draft_calib) && !g.attn_zero) {
         m.taps = decl_b(b, nm.f("draft_taps"), RAD_BF16, { T, ErnieDspark::kTaps * kEmbd },
                         RAD_BUF_PERSIST);
         if (!m.taps) return RAD_E_INVAL;
     }
     return rad_declare_logits(b, m.logits);
+}
+static bool ernie_arena_pack_on() {
+    const char* s = std::getenv("RADIANCE_ERNIE_ARENA_PACK");
+    return !s || std::atoi(s) != 0;
 }
 static int block_wires(RadBuilder* b, Model& m) {
     auto& g = m.g;
@@ -257,13 +269,64 @@ static int block_wires(RadBuilder* b, Model& m) {
     m.dw.out = m.y;
     m.fw.in = m.act;
     m.fw.out = m.y;
+    m.mw.in = m.act;
+    m.mw.out = m.y;
+    const bool pack = ernie_arena_pack_on() && !m.calib_trunk && !g.attn_zero && !m.pipe_on;
+    if (pack) {
+        const int64_t T = g.max_tok;
+        const uint32_t part_dt = g.wire_exact ? RAD_F32 : RAD_BF16;
+        const auto hsp = ErnieHca::split_of(g);
+        const bool halias = ErnieHca::head_alias_ok(g);
+        m.hw.part = hsp.heads ? decl_b(b, nm.f("hca.part"), part_dt,
+                                       { T, ErnieHca::kVhaRank * ErnieHca::kHeadDim })
+                  : halias    ? decl_b(b, nm.f("hca.part"), part_dt,
+                                       { 1, ErnieHca::kVhaRank * ErnieHca::kHeadDim })
+                              : 0;
+        m.hw.kv_tmp = decl_b(b, nm.f("hca.kv_tmp"), RAD_BF16, { T, ErnieHca::kHeadDim });
+        m.hw.k_raw  = decl_b(b, nm.f("hca.k_raw"), RAD_BF16, { T, ErnieHca::kHeadDim });
+        if (m.hca_cfg.ratio > 0) {
+            const int64_t mw = T / m.hca_cfg.ratio + g.max_seqs;
+            m.hw.comp_kg = decl_b(b, nm.f("hca.comp_kg"), RAD_BF16, { T, 2 * ErnieHca::kHeadDim });
+            m.hw.stage   = decl_b(b, nm.f("hca.stage"), RAD_BF16,
+                                  { mw * m.hca_cfg.ratio, 2 * ErnieHca::kHeadDim });
+            m.hw.page    = decl_b(b, nm.f("hca.page"), RAD_I32, { mw });
+            m.hw.bpos    = decl_b(b, nm.f("hca.bpos"), RAD_I32, { mw });
+            m.hw.nc      = decl_b(b, nm.f("hca.nc"), RAD_I32, { g.max_seqs });
+            if (!m.hw.comp_kg || !m.hw.stage || !m.hw.page || !m.hw.bpos || !m.hw.nc)
+                return RAD_E_INVAL;
+        }
+        const auto dsp = ErnieDsa::split_of(g);
+        const bool dalias = ErnieDsa::head_alias_ok(g);
+        m.dw.part = dsp.heads ? decl_b(b, nm.f("dsa.part"), part_dt,
+                                       { T, ErnieDsa::kVhaRank * ErnieDsa::kVHead })
+                  : dalias    ? decl_b(b, nm.f("dsa.part"), part_dt,
+                                       { 1, ErnieDsa::kVhaRank * ErnieDsa::kVHead })
+                              : 0;
+        RAD_ARCH_TRY(ErnieDense::declare_wire(b, nm, g, &m.fw, /*calib_ff=*/false));
+        if (((hsp.heads || halias) && !m.hw.part) || ((dsp.heads || dalias) && !m.dw.part) ||
+            !m.hw.kv_tmp || !m.hw.k_raw)
+            return RAD_E_INVAL;
+        if (m.pipe_on) return ErnieMoe::declare_wire(b, nm, g, m.moe_cfg, &m.mw);
+        using S = ErnieFfnShape;
+        const int64_t sn = ErnieMoe::shard_span(g, nullptr);
+        const int64_t sff_w = sn ? sn : S::kSharedFF;
+        m.mw.sgu = decl_b(b, nm.f("ernie_moe.shared_gate_up"), RAD_BF16, { T, 2 * sff_w });
+        const bool keep_sff_x = m.moe_cfg.calib_sff || !g.i8_group ||
+                                !rad_op_declared(b, "gated_had_quant_i8g");
+        m.mw.sff.x = keep_sff_x ? decl_b(b, nm.f("ernie_moe.shared_ff"), RAD_BF16, { T, sff_w }) : 0;
+        m.mw.sff_x_slot = std::make_shared<rad_buf>(m.mw.sff.x);
+        m.mw.sout = decl_b(b, nm.f("ernie_moe.shared_out"), RAD_BF16, { T, S::kEmbd });
+        m.mw.moe.ecnt = decl_b(b, nm.f("ernie_moe.ecnt"), RAD_I32, { m.moe_cfg.n_expert },
+                               RAD_BUF_PERSIST);
+        if (!m.mw.sgu || (keep_sff_x && !m.mw.sff.x) || !m.mw.sout || !m.mw.moe.ecnt)
+            return RAD_E_INVAL;
+        return m.mw.sff.declare_trunk(b, nm, g, "ernie_moe.shared_ff", sff_w);
+    }
     RAD_ARCH_TRY(ErnieHca::declare_wire(b, nm, g, m.hca_cfg, &m.hw));
     RAD_ARCH_TRY(ErnieDsa::declare_wire(b, nm, g, &m.dw, m.score_tok));
     if (!g.attn_zero) {
         RAD_ARCH_TRY(ErnieDense::declare_wire(b, nm, g, &m.fw, m.calib_trunk));
     }
-    m.mw.in = m.act;
-    m.mw.out = m.y;
     return ErnieMoe::declare_wire(b, nm, g, m.moe_cfg, &m.mw);
 }
 
@@ -425,13 +488,43 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, int l) {
         RAD_ARCH_TRY(lay.attn_hc.declare_pre_nq(b, lay.attn_gain, m.act));
     }
     const char* ap = nm.ckpt("%s.self_attn", pre);
-    if (lay.dsa)
-        RAD_ARCH_TRY(lay.sparse.declare(b, nm, g, l, m.dw, ap, &m.dsa_caches, m.calib.records(l),
+    const bool pack = ernie_arena_pack_on() && !m.calib_trunk && !g.attn_zero && !m.pipe_on;
+    if (lay.dsa) {
+        ErnieDsa::Wire dw = m.dw;
+        if (pack) {
+            char pfx[32];
+            std::snprintf(pfx, sizeof pfx, "blk.%d.dsa", l);
+            dw = ErnieDsa::Wire{};
+            dw.in = m.act;
+            dw.out = m.y;
+            dw.part = m.dw.part;
+            RAD_ARCH_TRY(ErnieDsa::declare_wire(b, nm, g, &dw, m.score_tok, pfx,
+                                                /*skip_dead_x=*/true));
+        }
+        RAD_ARCH_TRY(lay.sparse.declare(b, nm, g, l, dw, ap, &m.dsa_caches, m.calib.records(l),
                                         m.score_tok));
-    else {
+    } else {
         ErnieHca::Config hcfg = m.hca_cfg;
         hcfg.calib_gated = m.calib.records(l);
-        RAD_ARCH_TRY(lay.hca.declare(b, nm, g, l, hcfg, m.hw, ap, &m.hca_caches));
+        ErnieHca::Wire hw = m.hw;
+        if (pack) {
+            char pfx[32];
+            std::snprintf(pfx, sizeof pfx, "blk.%d.hca", l);
+            hw = ErnieHca::Wire{};
+            hw.in = m.act;
+            hw.out = m.y;
+            hw.part = m.hw.part;
+            hw.kv_tmp = m.hw.kv_tmp;
+            hw.k_raw = m.hw.k_raw;
+            hw.comp_kg = m.hw.comp_kg;
+            hw.stage = m.hw.stage;
+            hw.page = m.hw.page;
+            hw.bpos = m.hw.bpos;
+            hw.nc = m.hw.nc;
+            RAD_ARCH_TRY(ErnieHca::declare_wire(b, nm, g, hcfg, &hw, pfx,
+                                                /*skip_dead_x=*/true));
+        }
+        RAD_ARCH_TRY(lay.hca.declare(b, nm, g, l, hcfg, hw, ap, &m.hca_caches));
     }
     // The ffn connection is declared after the attention's post: declaration order is liveness.
     RAD_ARCH_TRY(lay.attn_hc.declare_post(b));
@@ -443,11 +536,27 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, int l) {
                                 &lay.ffn_nq));
         RAD_ARCH_TRY(lay.ffn_hc.declare_pre_nq(b, lay.ffn_gain, m.act));
     }
-    if (l == 0)
+    if (l == 0) {
         RAD_ARCH_TRY(lay.dense.declare(b, nm, g, l, m.fw, nm.ckpt("%s.mlp", pre), m.calib_trunk));
-    else
-        RAD_ARCH_TRY(lay.moe.declare(b, nm, g, l, m.moe_cfg, m.mw,
+    } else {
+        ErnieMoe::Wire mw = m.mw;
+        if (pack && !m.pipe_on) {
+            char pfx[32];
+            std::snprintf(pfx, sizeof pfx, "blk.%d.moe", l);
+            mw = ErnieMoe::Wire{};
+            mw.in = m.act;
+            mw.out = m.y;
+            mw.sgu = m.mw.sgu;
+            mw.sff = m.mw.sff;
+            mw.sff_x_slot = m.mw.sff_x_slot;
+            mw.sout = m.mw.sout;
+            mw.moe.ecnt = m.mw.moe.ecnt;
+            RAD_ARCH_TRY(ErnieMoe::declare_wire(b, nm, g, m.moe_cfg, &mw, pfx,
+                                                /*lazy_router=*/true));
+        }
+        RAD_ARCH_TRY(lay.moe.declare(b, nm, g, l, m.moe_cfg, mw,
                                      nm.ckpt("%s.block_sparse_moe", pre)));
+    }
     RAD_ARCH_TRY(lay.ffn_hc.declare_post(b));
     /* A drafter tap reads the layer's output: the mean of the streams after its ffn write. */
     for (int t = 0; (m.draft || m.draft_calib) && !g.attn_zero && t < ErnieDspark::kTaps; ++t)
@@ -609,6 +718,7 @@ static int drafter(RadBuilder* b, Model& m) {
     t.token = m.token; t.head = m.head; t.mm_r = m.mm_r; t.mm_t = m.mm_t;
     t.head_q = m.head_iq8r ? &m.head_q : nullptr;
     t.taps = m.taps;
+    t.per_stage_pack = ernie_arena_pack_on() && !m.calib_trunk && !m.g.attn_zero && !m.pipe_on;
     ErnieDspark::Config c{};
     c.base_layer = (int)kLayers;
     c.calib_history = m.draft_calib;
@@ -915,6 +1025,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const bool calib_exp_only = calib_dir && ctx->calib_layer_hi > 0 && ctx->calib_layer_lo >= 1;
     m.calib_trunk = calib_dir && !calib_exp_only;
     if (m.calib_trunk) m.moe_cfg.calib_sff = true;
+    m.pipe_on = pipe_env_on() && world > 1 && !m.calib_trunk && !exp_calib_on && !m.draft_calib;
     const bool span_step = ctx->span_pass_step != 0 && !calib_dir;
     m.moe_cfg.rows = span_step ? g.max_tok : std::min<int64_t>(g.max_tok, 1024);
     m.moe_cfg.reduce = world > 1;
@@ -1070,10 +1181,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
             return;
         }
         if (m.draft_calib)             m.ds.calib_step(c, batch);
-        else if (batch->draft_pass < 0) m.ds.context(c, batch);
+        else if (batch->draft_pass < 0) m.ds.context(c, batch, m.last_ckpt_cut);
         else                           m.ds.step(c, batch);
         return;
     }
+    m.last_ckpt_cut = batch->ckpt_cut;
     const int64_t T = batch->n_tok;
     RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.x, T));
     if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * kEmbd, brows(m.x, T), RAD_NONE);
@@ -1146,7 +1258,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
             pipe_join(c);
             for (int t = 0; (m.draft || m.draft_calib) && !m.g.attn_zero && t < ErnieDspark::kTaps;
                  ++t)
-                if (m.tap_at[t] == i) ErnieDspark::issue_tap(c, m.op_tap[t], m.h0, m.taps, t, T);
+                if (m.tap_at[t] == i) {
+                    int64_t r0 = 0, rn = T;
+                    if (!m.draft_calib) ErnieDspark::context_span(batch, 0, &r0, &rn);
+                    ErnieDspark::issue_tap(c, m.op_tap[t], m.h0, m.taps, t, T, r0, rn);
+                }
             continue;
         }
         if (m.ar_post_attn && T <= 32) {
@@ -1212,7 +1328,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         for (int t = 0; (m.draft || m.draft_calib) && !m.g.attn_zero && t < ErnieDspark::kTaps;
              ++t)
-            if (m.tap_at[t] == i) ErnieDspark::issue_tap(c, m.op_tap[t], m.h0, m.taps, t, T);
+            if (m.tap_at[t] == i) {
+                int64_t r0 = 0, rn = T;
+                if (!m.draft_calib) ErnieDspark::context_span(batch, 0, &r0, &rn);
+                ErnieDspark::issue_tap(c, m.op_tap[t], m.h0, m.taps, t, T, r0, rn);
+            }
     }
     RAD_ISSUE_N(c, m.contract, T, brows(m.h0, T), RAD_W(m.hc_fn), RAD_W(m.hc_scale),
                 RAD_W(m.hc_base), brows(m.x, T));

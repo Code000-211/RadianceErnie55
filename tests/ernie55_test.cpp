@@ -1058,7 +1058,7 @@ TEST(ernie55_p1_quantized_head_comp_proj_and_router_declare_and_step) {
         CHECK_EQ(pstr(hop, "dtype"), std::string("i8a8h"));
         CHECK_EQ(std::string(dhp->op), "gemm_nt_q");
         CHECK(b.op_of(m.head_cast) != nullptr);
-        CHECK(b.op_of(m.layers[1].moe.op_router_cast) != nullptr);
+        CHECK_EQ(m.layers[1].moe.op_router_cast, (rad_op)0);
         CHECK(b.op_of(m.ds.op_head_cast) != nullptr);
         const RecWeight* rw_ = find_w(b, "blk.1.ernie_router.weight");
         const RecWeight* rs = find_w(b, "blk.1.ernie_router.wscale");
@@ -1232,7 +1232,10 @@ TEST(ernie55_attn_shard_splits_heads_over_attn_world_and_keeps_tp1_whole) {
                 const bool zero = rank >= aw;
                 CHECK_EQ(count_op(b, "vha_postmix"), 0);
                 CHECK_EQ(count_op(b, "vha_postmix_partial"), zero ? 0 : 43);
-                CHECK_EQ(count_op(b, "vha_postmix_finish"), zero ? 0 : 43);
+                const int64_t n_vf = count_op(b, "vha_postmix_finish");
+                const int64_t n_vf_fused = count_op(b, "vha_finish_had_quant_i8g") +
+                                           count_op(b, "vha_finish_gate_had_quant_i8g");
+                CHECK_EQ(n_vf ? n_vf : n_vf_fused, zero ? 0 : 43);
                 /* 1 embed_ar + 1 shared m.attn_ar + 42 MoE latent_ar + 43 head-partial ar. */
                 CHECK_EQ(count_op(b, "all_reduce"), 87);
                 if (!zero) {

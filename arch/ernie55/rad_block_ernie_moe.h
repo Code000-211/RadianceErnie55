@@ -234,17 +234,19 @@ struct ErnieDense {
 
     /* Declares the scratch (gu, ff) once; `in` and `out` are the caller's and left as they are. */
     static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, Wire* w,
-                            bool calib_ff = false) {
+                            bool calib_ff = false, const char* pfx = "ernie_dense") {
         if (!b || !w) return RAD_E_INVAL;
         int aw = 1;
         const bool sharded = !g.attn_zero && sharded_world(g, &aw);
         const int64_t T = g.max_tok;
         const int64_t F = sharded ? ErnieFfnShape::kDenseFF / aw : ErnieFfnShape::kDenseFF;
-        w->gu = decl_b(b, nm.f("ernie_dense.gate_up"), RAD_BF16, { T, 2 * F });
+        char stem[96];
+        w->gu = decl_b(b, nm.f("%s.gate_up", pfx), RAD_BF16, { T, 2 * F });
         const bool keep_ff_x = calib_ff || !g.i8_group || !rad_op_declared(b, "gated_had_quant_i8g");
-        w->ff.x = keep_ff_x ? decl_b(b, nm.f("ernie_dense.ff"), RAD_BF16, { T, F }) : 0;
+        w->ff.x = keep_ff_x ? decl_b(b, nm.f("%s.ff", pfx), RAD_BF16, { T, F }) : 0;
         if (!w->gu || (keep_ff_x && !w->ff.x)) return RAD_E_INVAL;
-        return w->ff.declare_trunk(b, nm, g, "ernie_dense.ff", F);
+        std::snprintf(stem, sizeof stem, "%s.ff", pfx);
+        return w->ff.declare_trunk(b, nm, g, stem, F);
     }
 
     /* `ckpt_mlp`: "model.layers.0.mlp". */
@@ -382,29 +384,32 @@ struct ErnieMoe {
         return RAD_OK;
     }
 
-    /* Declares the scratch once, for every MoE layer; `in` and `out` are the caller's and left as
-     * they are. */
-    static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, const Config& c, Wire* w) {
+    /* Declares the scratch once, or per layer when `pfx` names a layer scope; pre-populated
+     * shared concurrent/persistent buffers (`sgu`, `sff`, `sout`, `moe.ecnt`) are kept as-is. */
+    static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, const Config& c, Wire* w,
+                            const char* pfx = "ernie_moe", bool lazy_router = false) {
         if (!b || !w) return RAD_E_INVAL;
         RAD_ARCH_TRY(check_config(c));
         using S = ErnieFfnShape;
         const int64_t T = g.max_tok, slots = pass_rows(g, c) * S::kTopK, ne = c.n_expert;
-        /* With the trunk sharded, the shared expert's gate_up and SiTU buffers hold this rank's
-         * slice; its output is the full 4096 wide partial the layer's all-reduce sums. */
         const int64_t sn = shard_span(g, nullptr);
         const int64_t sff_w = sn ? sn : S::kSharedFF;
-        w->logits = decl_b(b, nm.f("ernie_moe.logits"), RAD_F32, { T, 2 * S::kExperts });
-        w->router_y = decl_b(b, nm.f("ernie_moe.router_y"), RAD_BF16, { T, 2 * S::kExperts });
-        w->sgu = decl_b(b, nm.f("ernie_moe.shared_gate_up"), RAD_BF16, { T, 2 * sff_w });
+        char stem[96];
+        w->logits   = lazy_router ? 0 : decl_b(b, nm.f("%s.logits", pfx), RAD_F32, { T, 2 * S::kExperts });
+        w->router_y = lazy_router ? 0 : decl_b(b, nm.f("%s.router_y", pfx), RAD_BF16, { T, 2 * S::kExperts });
+        if (!w->sgu) w->sgu = decl_b(b, nm.f("%s.shared_gate_up", pfx), RAD_BF16, { T, 2 * sff_w });
         const bool keep_sff_x = c.calib_sff || !g.i8_group ||
                                 !rad_op_declared(b, "gated_had_quant_i8g");
-        w->sff.x = keep_sff_x ? decl_b(b, nm.f("ernie_moe.shared_ff"), RAD_BF16, { T, sff_w }) : 0;
-        w->sff_x_slot = std::make_shared<rad_buf>(w->sff.x);
-        w->sout = decl_b(b, nm.f("ernie_moe.shared_out"), RAD_BF16, { T, S::kEmbd });
-        w->lat.x = decl_b(b, nm.f("ernie_moe.latent"), RAD_BF16, { T, S::kLatent });
-        w->ln.x = decl_b(b, nm.f("ernie_moe.latent_norm"), RAD_BF16, { T, S::kLatent });
-        if (!w->logits || !w->router_y || !w->sgu || (keep_sff_x && !w->sff.x) || !w->sout ||
-            !w->lat.x || !w->ln.x)
+        const bool have_sff = w->sff.cq() != 0 && w->sff.cs() != 0;
+        if (!have_sff) {
+            w->sff.x = keep_sff_x ? decl_b(b, nm.f("%s.shared_ff", pfx), RAD_BF16, { T, sff_w }) : 0;
+            w->sff_x_slot = std::make_shared<rad_buf>(w->sff.x);
+        }
+        if (!w->sout)  w->sout  = decl_b(b, nm.f("%s.shared_out", pfx), RAD_BF16, { T, S::kEmbd });
+        if (!w->lat.x) w->lat.x = decl_b(b, nm.f("%s.latent", pfx), RAD_BF16, { T, S::kLatent });
+        w->ln.x = decl_b(b, nm.f("%s.latent_norm", pfx), RAD_BF16, { T, S::kLatent });
+        if ((!lazy_router && (!w->logits || !w->router_y)) || !w->sgu ||
+            (keep_sff_x && !w->sff.x) || !w->sout || !w->lat.x || !w->ln.x)
             return RAD_E_INVAL;
         auto decl_exp_act = [&](ActQ& a, const char* name, int64_t width, int64_t rows) {
             if (c.expert_iqr)
@@ -414,23 +419,33 @@ struct ErnieMoe {
             a.ue8m0 = true;
             return a.declare_qs(b, nm, g, name, width, rows);
         };
-        RAD_ARCH_TRY(decl_exp_act(w->lat, "ernie_moe.latent", S::kLatent, 0));
-        RAD_ARCH_TRY(w->sff.declare_trunk(b, nm, g, "ernie_moe.shared_ff", sff_w));
-        RAD_ARCH_TRY(w->ln.declare_trunk(b, nm, g, "ernie_moe.latent_norm", S::kLatent));
+        std::snprintf(stem, sizeof stem, "%s.latent", pfx);
+        RAD_ARCH_TRY(decl_exp_act(w->lat, stem, S::kLatent, 0));
+        if (!have_sff) {
+            std::snprintf(stem, sizeof stem, "%s.shared_ff", pfx);
+            RAD_ARCH_TRY(w->sff.declare_trunk(b, nm, g, stem, sff_w));
+        }
+        std::snprintf(stem, sizeof stem, "%s.latent_norm", pfx);
+        RAD_ARCH_TRY(w->ln.declare_trunk(b, nm, g, stem, S::kLatent));
 
+        const rad_buf shared_ecnt = w->moe.ecnt;
         MoeQ::Wire& m = w->moe;
         m = MoeQ::Wire{};
-        m.ids = decl_b(b, nm.f("ernie_moe.ids"), RAD_I32, { T, S::kTopK });
-        m.ew = decl_b(b, nm.f("ernie_moe.ew"), RAD_F32, { T, S::kTopK });
-        m.eoff = decl_b(b, nm.f("ernie_moe.eoff"), RAD_I32, { ne + 1 });
-        m.ecnt = decl_b(b, nm.f("ernie_moe.ecnt"), RAD_I32, { ne }, RAD_BUF_PERSIST);
-        m.sorted = decl_b(b, nm.f("ernie_moe.sorted"), RAD_I32, { slots });
-        m.egu = decl_b(b, nm.f("ernie_moe.egu"), RAD_BF16, { slots, 2 * S::kExpertFF });
-        m.eff.x = decl_b(b, nm.f("ernie_moe.eff"), RAD_BF16, { slots, S::kExpertFF });
-        m.edn = decl_b(b, nm.f("ernie_moe.edn"), RAD_BF16, { slots, S::kLatent });
-        if (!m.ids || !m.ew || !m.eoff || !m.ecnt || !m.sorted || !m.egu || !m.eff.x || !m.edn)
+        m.ids = decl_b(b, nm.f("%s.ids", pfx), RAD_I32, { T, S::kTopK });
+        m.ew = decl_b(b, nm.f("%s.ew", pfx), RAD_F32, { T, S::kTopK });
+        m.eoff = decl_b(b, nm.f("%s.eoff", pfx), RAD_I32, { ne + 1 });
+        m.ecnt = shared_ecnt ? shared_ecnt : decl_b(b, nm.f("%s.ecnt", pfx), RAD_I32, { ne }, RAD_BUF_PERSIST);
+        m.sorted = decl_b(b, nm.f("%s.sorted", pfx), RAD_I32, { slots });
+        m.egu = decl_b(b, nm.f("%s.egu", pfx), RAD_BF16, { slots, 2 * S::kExpertFF });
+        const bool keep_eff_x = !c.expert_iqr || g.w_bf16 ||
+                                !rad_op_declared(b, "gated_had_quant_i8g");
+        m.eff.x = keep_eff_x ? decl_b(b, nm.f("%s.eff", pfx), RAD_BF16, { slots, S::kExpertFF }) : 0;
+        m.edn = decl_b(b, nm.f("%s.edn", pfx), RAD_BF16, { slots, S::kLatent });
+        if (!m.ids || !m.ew || !m.eoff || !m.ecnt || !m.sorted || !m.egu ||
+            (keep_eff_x && !m.eff.x) || !m.edn)
             return RAD_E_INVAL;
-        return decl_exp_act(m.eff, "ernie_moe.eff", S::kExpertFF, slots);
+        std::snprintf(stem, sizeof stem, "%s.eff", pfx);
+        return decl_exp_act(m.eff, stem, S::kExpertFF, slots);
     }
 
     static const int32_t* layer_order(const Config& c, int l) {
@@ -516,7 +531,7 @@ struct ErnieMoe {
             ? (w.lat.q8 && w.lat.s8 && w.lat.q8_fed && w.lat.q8_rot &&
                w.lat.g8 == RAD_SCALE_GROUP && w.moe.eff.q8_fed)
             : (w.lat.q && w.lat.s && w.lat.group == S::kExpertGroup && !w.moe.eff.q8_fed);
-        if (!w.logits || !w.sgu || !w.sout || !w.lat.x || !lat_ok || !w.ln.x || !w.ln.cq() ||
+        if (!w.sgu || !w.sout || !w.lat.x || !lat_ok || !w.ln.x || !w.ln.cq() ||
             !w.ln.cs() || w.ln.cg() != (g.i8_group ? S::kTrunkGroup : (int64_t)RAD_SCALE_GROUP) ||
             !w.moe.ids || !w.moe.ew) {
             fprintf(stderr, "radiance: layer %d: the latent MoE's scratch is ErnieMoe::declare_wire's; "
@@ -554,8 +569,12 @@ struct ErnieMoe {
             RadEncoding renc{};
             router_iq8r = weight_enc(b, rn, &renc) && linear_is_iq8r(renc);
             if (router_iq8r) {
-                if (!w.in.q8 || !w.in.s8 || w.in.g8 != S::kTrunkGroup || !w.router_y)
+                if (!w.in.q8 || !w.in.s8 || w.in.g8 != S::kTrunkGroup)
                     return RAD_E_DTYPE;
+                if (!w.router_y)
+                    w.router_y = decl_b(b, nm.f("blk.%d.moe.router_y", l), RAD_BF16,
+                                        { g.max_tok, 2 * S::kExperts });
+                if (!w.router_y) return RAD_E_INVAL;
                 w_router = decl_view(b, rn, nullptr, "codes", RAD_I8,
                                      { 2 * S::kExperts, S::kEmbd }, RAD_ACCESS_PER_TOKEN,
                                      RAD_SHARD_NONE, grp);
@@ -569,6 +588,10 @@ struct ErnieMoe {
                 if (!op_router) return RAD_E_INVAL;
                 op_router_cast = 0;
             } else {
+                if (!w.logits)
+                    w.logits = decl_b(b, nm.f("blk.%d.moe.logits", l), RAD_F32,
+                                      { g.max_tok, 2 * S::kExperts });
+                if (!w.logits) return RAD_E_INVAL;
                 w_router = decl_w(b, rn, RAD_BF16, { 2 * S::kExperts, S::kEmbd },
                                   RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
                 if (!w_router) return RAD_E_INVAL;
@@ -606,6 +629,10 @@ struct ErnieMoe {
                                    RAD_WEIGHTS(w_bias, w_scale)),
                          { r_in }, { w.moe.ids, w.moe.ew });
             if (!op_topk && router_iq8r) {
+                if (!w.logits)
+                    w.logits = decl_b(b, nm.f("blk.%d.moe.logits", l), RAD_F32,
+                                      { g.max_tok, 2 * S::kExperts });
+                if (!w.logits) return RAD_E_INVAL;
                 op_router_cast = cast_op(b, g.max_tok, 2 * S::kExperts, "bf16", "f32",
                                          w.router_y, w.logits);
                 if (!op_router_cast) return RAD_E_INVAL;
@@ -721,6 +748,18 @@ struct ErnieMoe {
         MoeQ::Wire mw = w.moe;
         mw.h = w.lat;
         RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, ms, false, false));
+        {
+            const rad_op moe_tail = moe.op_add       ? moe.op_add
+                                  : moe.op_ar        ? moe.op_ar
+                                  : moe.op_combine   ? moe.op_combine
+                                  : moe.op_shared_ar ? moe.op_shared_ar
+                                  : moe.op_moe_ar    ? moe.op_moe_ar
+                                                     : moe.op_gather;
+            if (moe_tail && g.max_tok > moe.c.rows) {
+                for (rad_buf v : { w.moe.ids, w.lat.q, w.lat.s, w.lat.q8, w.lat.s8 })
+                    if (v) RAD_ARCH_TRY(rad_op_reads(b, moe_tail, &v, 1));
+            }
+        }
 
         /* Single-token collaborative router+scatter fusion (M == 1): router_ernie_block_scatter
          * runs all 8 waves across 512 experts and folds moe_scatter into the same workgroup

@@ -103,7 +103,8 @@ struct ErnieDspark {
         /* Non-null when the shared lm_head is IQ8R: the drafter reuses its views and declares
          * its own quant, GEMM and f32 cast. Null keeps logits_gemm over `head`. */
         const LinearQ* head_q = nullptr;
-        rad_buf taps = 0;            /* [max_tok, 3 * 4096] bf16 PERSIST, written by the trunk */
+        rad_buf taps = 0;            /* [max_tok, 3 * 4096] bf16, written by the trunk */
+        bool    per_stage_pack = false;
     };
 
     /* One draft stage: model.mtp.i, the trunk's H+MoE layer without the compressor. */
@@ -156,13 +157,33 @@ struct ErnieDspark {
                          RAD_NOWEIGHTS),
                   { h0 }, { taps });
     }
-    static void issue_tap(RadCtx* c, rad_op op, rad_buf h0, rad_buf taps, int tap, int64_t T) {
-        RAD_ISSUE_N(c, op, T, brows(h0, T), bcol(taps, (int64_t)tap * kEmbd, kEmbd, T));
+    static constexpr int64_t kContextKeep = kWindow + ErnieHca::kRawBlock;
+    static void context_span(const RadBatch* batch, int64_t ckpt_cut, int64_t* r0_out,
+                             int64_t* rn_out) {
+        const int64_t T = batch ? batch->n_tok : 0;
+        if (batch && batch->n_seq == 1 && T > kContextKeep && ckpt_cut <= 0 &&
+            batch->ckpt_cut <= 0) {
+            *r0_out = T - kContextKeep;
+            *rn_out = kContextKeep;
+        } else {
+            *r0_out = 0;
+            *rn_out = T;
+        }
+    }
+    static void issue_tap(RadCtx* c, rad_op op, rad_buf h0, rad_buf taps, int tap, int64_t T,
+                          int64_t r0 = 0, int64_t rn = 0) {
+        if (rn <= 0) rn = T - r0;
+        if (r0 == 0 && rn == T) {
+            RAD_ISSUE_N(c, op, T, brows(h0, T), bcol(taps, (int64_t)tap * kEmbd, kEmbd, T));
+            return;
+        }
+        RAD_ISSUE_N(c, op, rn, brow_slice(h0, r0, rn, kStreams * kEmbd),
+                    bcol_at(taps, r0, kTaps * kEmbd, (int64_t)tap * kEmbd, kEmbd, rn));
     }
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, const Trunk& trunk);
     /* The context pass, one row per trunk row (RadBatch::draft_pass < 0). */
-    void context(RadCtx* c, const RadBatch* batch) const;
+    void context(RadCtx* c, const RadBatch* batch, int64_t last_ckpt_cut = 0) const;
     /* The query pass, the head and the walk, `kBlock` rows a sequence (draft_pass > 0). */
     void step(RadCtx* c, const RadBatch* batch) const;
     /* History-only calibration pass (RAD_DRAFT_HISTORY, draft_pass < 0). */
@@ -239,8 +260,20 @@ inline int ErnieDspark::declare_stage(RadBuilder* b, Names& nm, int i) {
     hc.theta = 8000000.0;
     hc.yarn = false;
     ErnieHca::Wire hw = t.hw;
-    hw.in = t.act;
-    hw.out = t.y;
+    if (t.per_stage_pack && !g.attn_zero) {
+        char pfx[32];
+        std::snprintf(pfx, sizeof pfx, "dspark.%d.hca", i);
+        hw = ErnieHca::Wire{};
+        hw.in = t.act;
+        hw.out = t.y;
+        hw.part = t.hw.part;
+        hw.kv_tmp = t.hw.kv_tmp;
+        hw.k_raw = t.hw.k_raw;
+        RAD_ARCH_TRY(ErnieHca::declare_wire(b, nm, g, hc, &hw, pfx, /*skip_dead_x=*/true));
+    } else {
+        hw.in = t.act;
+        hw.out = t.y;
+    }
     RAD_ARCH_TRY(s.hca.declare(b, nm, g, l, hc, hw, nm.ckpt("%s.self_attn", pre), &kv));
     RAD_ARCH_TRY(s.attn_hc.declare_post(b));
     RAD_ARCH_TRY(connection(b, nm, s.ffn_hc, pre, "mlp", l,
@@ -250,9 +283,30 @@ inline int ErnieDspark::declare_stage(RadBuilder* b, Names& nm, int i) {
                             &s.ffn_nq));
     RAD_ARCH_TRY(s.ffn_hc.declare_pre_nq(b, s.ffn_gain, t.act));
     ErnieMoe::Wire mw = t.mw;
-    mw.in = t.act;
-    mw.out = t.y;
-    RAD_ARCH_TRY(s.moe.declare(b, nm, g, l, t.moe_cfg, mw,
+    Geom mg_moe = g;
+    ErnieMoe::Config mcfg_moe = t.moe_cfg;
+    if (t.per_stage_pack && !g.attn_zero) {
+        char pfx[32];
+        std::snprintf(pfx, sizeof pfx, "dspark.%d.moe", i);
+        if (!cfg.calib_history) {
+            mg_moe.max_tok = qrows;
+            mcfg_moe.rows = std::min<int64_t>(t.moe_cfg.rows, qrows);
+        }
+        mw = ErnieMoe::Wire{};
+        mw.in = t.act;
+        mw.out = t.y;
+        mw.sgu = t.mw.sgu;
+        mw.sff = t.mw.sff;
+        mw.sff_x_slot = t.mw.sff_x_slot;
+        mw.sout = t.mw.sout;
+        mw.moe.ecnt = t.mw.moe.ecnt;
+        RAD_ARCH_TRY(ErnieMoe::declare_wire(b, nm, mg_moe, mcfg_moe, &mw, pfx,
+                                            /*lazy_router=*/true));
+    } else {
+        mw.in = t.act;
+        mw.out = t.y;
+    }
+    RAD_ARCH_TRY(s.moe.declare(b, nm, mg_moe, l, mcfg_moe, mw,
                                nm.ckpt("%s.block_sparse_moe", pre)));
     return s.ffn_hc.declare_post(b);
 }
@@ -620,15 +674,25 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
 
 /* ------------------------------------------------------------------------------ the context pass */
 
-inline void ErnieDspark::context(RadCtx* c, const RadBatch* batch) const {
+inline void ErnieDspark::context(RadCtx* c, const RadBatch* batch, int64_t last_ckpt_cut) const {
     if (g.attn_zero) return;
     const int64_t T = batch->n_tok;
     if (T <= 0) return;
-    feat_q.step(c, T);
-    feat_proj.step(c, feat, t.x, T);
-    RAD_ISSUE_N(c, op_fnorm, T, brows(t.x, T), RAD_W(w_fnorm), brows(t.act.x, T));
-    act_q.step(c, T);
-    for (int i = 0; i < kStages; ++i) st[i].hca.store_kv(c, batch);
+    int64_t r0 = 0, rn = T;
+    context_span(batch, last_ckpt_cut, &r0, &rn);
+    if (r0 == 0 && rn == T) {
+        feat_q.step(c, T);
+        feat_proj.step(c, feat, t.x, T);
+        RAD_ISSUE_N(c, op_fnorm, T, brows(t.x, T), RAD_W(w_fnorm), brows(t.act.x, T));
+        act_q.step(c, T);
+        for (int i = 0; i < kStages; ++i) st[i].hca.store_kv(c, batch);
+        return;
+    }
+    feat_q.step_n(c, T, r0, rn);
+    feat_proj.step(c, feat, t.x, T, r0, rn, 0);
+    RAD_ISSUE_N(c, op_fnorm, rn, brows(t.x, rn), RAD_W(w_fnorm), brows(t.act.x, rn));
+    act_q.step_n(c, rn);
+    for (int i = 0; i < kStages; ++i) st[i].hca.store_kv(c, batch, false, r0, rn, 0);
 }
 
 inline void ErnieDspark::run_stages(RadCtx* c, const RadBatch* batch, int64_t T) const {
