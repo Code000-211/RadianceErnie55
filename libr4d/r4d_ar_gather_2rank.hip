@@ -142,7 +142,7 @@ void r4d_ar_gather_2rank(long peer_scratch, long my_scratch, long peer_flags, lo
                          long nthreads, long drain, long acq, long dpitch, long spitch,
                          long stage) {
   hipStream_t st = (hipStream_t)stream_i;
-  const int esize = (dtype == 2) ? 4 : 2;
+  const int esize = (dtype == 2) ? 4 : (dtype == 3) ? 1 : 2;
   const long nbytes = (long)n_elem * esize;
   if (nbytes % 16 != 0) throw std::runtime_error("all_gather: n_elem*esize not 16B-aligned");
   if (rank != 0 && rank != 1) throw std::runtime_error("all_gather: rank must be 0 or 1");

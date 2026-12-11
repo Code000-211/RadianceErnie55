@@ -978,20 +978,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (ErnieHca::split_of(g).out) {
         m.attn_ar = GlmTp::reduce(b, g, m.y, true);
         if (!m.attn_ar) return RAD_E_INVAL;
-        if (g.world == 3 && rad_op_declared(b, "ar_mhc_post") != 0) {
+        if ((g.world == 3 || g.world == 4) && rad_op_declared(b, "ar_mhc_post") != 0) {
             const int64_t fuse_max = g.max_tok < 32 ? g.max_tok : 32;
             auto decl_ar_post = [&](rad_buf h, rad_buf out) {
-                return rw(b,
-                          RAD_OP(b, "ar_mhc_post",
-                                 RAD_PARAMS(RAD_RANGE("M", 1, fuse_max), RAD_INT("n", kEmbd),
-                                            RAD_INT("hc", kStreams), RAD_INT("world_size", g.world),
-                                            RAD_STR("dtype", g.dtype), RAD_INT("wire", 0)),
-                                 RAD_NOWEIGHTS),
-                          { m.y, h, m.post, m.comb }, { m.y, out });
+                rad_op op = RAD_OP_OPT(b, "ar_mhc_post",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, fuse_max), RAD_INT("n", kEmbd),
+                                                  RAD_INT("hc", kStreams), RAD_INT("world_size", g.world),
+                                                  RAD_STR("dtype", g.dtype), RAD_INT("wire", 0)),
+                                       RAD_NOWEIGHTS);
+                return op ? rw(b, op, { m.y, h, m.post, m.comb }, { m.y, out }) : 0;
             };
             m.ar_post_attn = decl_ar_post(m.h0, m.h1);
             m.ar_post_l0 = decl_ar_post(m.h1, m.h0);
-            if (!m.ar_post_attn || !m.ar_post_l0) return RAD_E_INVAL;
+            if (!m.ar_post_attn || !m.ar_post_l0) m.ar_post_attn = m.ar_post_l0 = 0;
         }
         if (g.attn_zero) {
             m.zero_y = rw(b, RAD_OP(b, "fill",
