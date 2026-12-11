@@ -1,7 +1,7 @@
 server:
   host: 127.0.0.1
   port: 8000
-  kernels: libr4d,spechub,libavx,libgeneric
+  kernels: libr4d_ernie55,spechub,libavx,libgeneric
 models:
   ernie55-u21:
     model: /path/to/ernie55-u21/ernie55-u21.rad
