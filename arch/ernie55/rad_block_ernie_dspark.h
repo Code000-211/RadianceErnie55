@@ -285,9 +285,10 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
      * One RAD_KV_WINDOW group for the three stages, the trunk HCA window's layout (a 512-wide
      * latent as K | V halves of 256, block 16). */
     {
+        const bool i8_kv = g.kv_dtype && !std::strcmp(g.kv_dtype, "i8");
         RadKVGroupDecl d{};
         d.kind = RAD_KV_WINDOW;
-        d.dtype = RAD_BF16;
+        d.dtype = i8_kv ? RAD_I8 : RAD_BF16;
         d.n_head_kv = 1;
         d.head_dim = ErnieHca::kHeadDim / 2;
         d.window = kWindow;
@@ -301,7 +302,7 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                                          RAD_INT("head_dim", ErnieHca::kHeadDim / 2),
                                          RAD_INT("n_head_kv", 1),
                                          RAD_INT("block_size", ErnieHca::kRawBlock),
-                                         RAD_STR("kv_dtype", "bf16")),
+                                         RAD_STR("kv_dtype", i8_kv ? "i8" : "bf16")),
                               RAD_NOWEIGHTS),
                     {}, {}))
                 return RAD_E_INVAL;
@@ -467,6 +468,8 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
         }
     }
     for (int i = 0; i < kStages; ++i) RAD_ARCH_TRY(declare_stage(b, nm, i));
+    if (!c.calib_history)
+        for (int i = 0; i + 1 < kStages; ++i) st[i].moe.xp_next = &st[i + 1].moe;
     /* The kv_stores read the window group's block size back once its first op resolved it. */
     if (!g.attn_zero && rad_kv_block_size(b, kv.raw) != ErnieHca::kRawBlock) return RAD_E_INVAL;
     if (c.calib_history) return RAD_OK;

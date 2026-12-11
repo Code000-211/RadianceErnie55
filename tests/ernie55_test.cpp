@@ -1274,7 +1274,7 @@ TEST(ernie55_attn_shard_splits_heads_over_attn_world_and_keeps_tp1_whole) {
     }
 }
 
-TEST(ernie55_i8_kv_uses_int8_for_dsa_latent_and_bf16_for_hca) {
+TEST(ernie55_i8_kv_uses_int8_for_dsa_latent_and_hca_raw) {
     MetaKV mk = ernie55_meta();
     RadArchProbe pb{};
     REQUIRE_EQ(ernie55::probe(mk.meta(), &pb), RAD_OK);
@@ -1285,24 +1285,28 @@ TEST(ernie55_i8_kv_uses_int8_for_dsa_latent_and_bf16_for_hca) {
         RadBuildCtx ctx = ernie55_ctx(rank, 3);
         ctx.kv_dtype = RAD_I8;
         REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
-        bool saw_dsa_lat = false, saw_hca_raw = false;
+        bool saw_dsa_lat = false, saw_hca_raw = false, saw_hca_comp = false, saw_hca_state = false;
         for (const RecKV& g : b.kv_groups) {
             if (g.name == "kv_dsa_latent") { CHECK_EQ(g.d.dtype, (uint32_t)RAD_I8);   saw_dsa_lat = true; }
-            if (g.name == "kv_hca_raw")    { CHECK_EQ(g.d.dtype, (uint32_t)RAD_BF16); saw_hca_raw = true; }
+            if (g.name == "kv_hca_raw")    { CHECK_EQ(g.d.dtype, (uint32_t)RAD_I8);   saw_hca_raw = true; }
+            if (g.name == "kv_hca_comp")   { CHECK_EQ(g.d.dtype, (uint32_t)RAD_BF16); saw_hca_comp = true; }
+            if (g.name == "kv_hca_state")  { CHECK_EQ(g.d.dtype, (uint32_t)RAD_BF16); saw_hca_state = true; }
         }
-        CHECK(saw_dsa_lat && saw_hca_raw);
+        CHECK(saw_dsa_lat && saw_hca_raw && saw_hca_comp && saw_hca_state);
         if (rank == 0) {
             const RecOp* ma = find_op(b, "mla_attn_sparse");
             const RecOp* ha = find_op(b, "hca_attn");
             REQUIRE(ma && ha);
             CHECK_EQ(pstr(ma, "kv_dtype"), std::string("i8"));
-            int dsa_stores = 0, hca_stores = 0;
+            int dsa_stores = 0, hca_raw_stores = 0;
             for (const RecOp& o : b.ops) {
                 if (o.op != "kv_store") continue;
-                if (pint(&o, "head_dim") == 288) { CHECK_EQ(pstr(&o, "kv_dtype"), std::string("i8")); ++dsa_stores; }
-                else { CHECK_EQ(pstr(&o, "kv_dtype"), std::string("bf16")); ++hca_stores; }
+                const int64_t hd = pint(&o, "head_dim");
+                if (hd == 288) { CHECK_EQ(pstr(&o, "kv_dtype"), std::string("i8")); ++dsa_stores; }
+                else if (hd == 256) { CHECK_EQ(pstr(&o, "kv_dtype"), std::string("i8")); ++hca_raw_stores; }
+                else { CHECK_EQ(pstr(&o, "kv_dtype"), std::string("bf16")); }
             }
-            CHECK(dsa_stores > 0 && hca_stores > 0);
+            CHECK(dsa_stores > 0 && hca_raw_stores > 0);
             auto dec = kit(b, { 1 }, {});
             auto pre = kit(b, {}, { 32 });
             auto ctxs = run_passes(b, ernie55::step, { dec.get(), pre.get() }, rank, 3);
@@ -1316,6 +1320,85 @@ TEST(ernie55_i8_kv_uses_int8_for_dsa_latent_and_bf16_for_hca) {
         ctx.kv_dtype = RAD_F8E4M3;
         CHECK_EQ(stderr_of_rc([&] { return ernie55::declare(&b, mk.meta(), &ctx); }),
                  RAD_E_UNSUPPORTED);
+    }
+}
+
+TEST(ernie55_xp_next_links_routed_layers_and_respects_ep_order) {
+    MetaKV mk = ernie55_meta();
+    RadBuilder b;
+    ernie55_encs(b, false, true);
+    RadBuildCtx ctx = ernie55_ctx(0, 3);
+    REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+    REQUIRE(ernie55::models[0] != nullptr);
+    const ernie55::Model& m = *ernie55::models[0];
+    for (int l = 1; l + 1 < ernie55::kLayers; ++l) {
+        CHECK(m.layers[(size_t)l].moe.xp_next == &m.layers[(size_t)(l + 1)].moe);
+        const RadPrefetchNext& xp = m.layers[(size_t)l].moe.xp;
+        CHECK_EQ(xp.layer, l);
+        CHECK_EQ(xp.n_expert, (int64_t)512);
+        CHECK_EQ(xp.top_k, (int64_t)10);
+        CHECK_EQ(xp.n_parts, 4);
+        CHECK_EQ(xp.router, m.layers[(size_t)l].moe.w_router);
+        REQUIRE(xp.parts != nullptr && xp.count_at != nullptr);
+        const int64_t ne = m.layers[(size_t)l].moe.moe.n_reg;
+        const int64_t base = m.layers[(size_t)l].moe.cfg.expert_base;
+        for (int64_t s = 0; s < ne; ++s) {
+            CHECK_EQ(xp.count_at[base + s], (int32_t)s);
+            CHECK(xp.parts[(base + s) * 4 + 0] != 0);
+            CHECK(xp.parts[(base + s) * 4 + 2] != 0);
+        }
+    }
+    CHECK(m.layers[42].moe.xp_next == nullptr);
+}
+
+TEST(ernie55_pipe_two_piece_prefill_on_tp2_tp3_tp4_is_lint_clean) {
+    struct EnvGuard {
+        const char* prev = nullptr;
+        bool had = false;
+        EnvGuard() {
+            const char* p = std::getenv("RADIANCE_ERNIE_PIPE");
+            if (p) { had = true; prev = p; }
+            setenv("RADIANCE_ERNIE_PIPE", "1", 1);
+        }
+        ~EnvGuard() {
+            if (had) setenv("RADIANCE_ERNIE_PIPE", prev, 1);
+            else unsetenv("RADIANCE_ERNIE_PIPE");
+        }
+    } guard;
+    MetaKV mk = ernie55_meta();
+    struct Case { int world; int rank; };
+    for (const Case& cs : std::vector<Case>{ { 2, 0 }, { 3, 0 }, { 3, 2 }, { 4, 0 } }) {
+        RadBuilder b;
+        ernie55_encs(b);
+        RadBuildCtx ctx = ernie55_ctx(cs.rank, cs.world, 2048, 4096);
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+        REQUIRE(ernie55::models[0] != nullptr);
+        CHECK(ernie55::models[0]->pipe_on);
+        CHECK(b.lane1_w0 >= 0 && b.lane1_w1 >= b.lane1_w0);
+        auto pre = kit(b, {}, { 2048 });
+        auto dec = kit(b, { 1 }, {});
+        auto ctxs = run_passes(b, ernie55::step, { pre.get(), dec.get() }, cs.rank, cs.world);
+        CHECK_PASSES(b, ctxs);
+        int pre_lane1 = 0, dec_lane1 = 0, pre_lane1_ar = 0, pre_lane0_ar = 0;
+        for (const RecIssue& is : ctxs[0]->issues) {
+            const RecOp* ro = b.op_of(is.op);
+            const bool is_ar = ro && ro->op == "all_reduce";
+            if (is.lane == 1) {
+                ++pre_lane1;
+                if (is_ar) ++pre_lane1_ar;
+            } else if (is_ar) {
+                ++pre_lane0_ar;
+            }
+        }
+        for (const RecIssue& is : ctxs[1]->issues) dec_lane1 += (is.lane == 1);
+        CHECK(pre_lane1 > 0);
+        CHECK_EQ(dec_lane1, 0);
+        /* Every routed layer (42) emits 2 MoE latent all_reduces on lane 1 (= 84); TP3 additionally
+         * emits 2*42 + 2 layer-0 attn/dense all_reduces on lane 1 (= 170); embed_ar runs on lane 0 (= 1). */
+        const int want_lane1_ar = cs.world == 3 ? 170 : 84;
+        const int want_lane0_ar = 1;
+        CHECK_EQ(pre_lane1_ar, want_lane1_ar);
+        CHECK_EQ(pre_lane0_ar, want_lane0_ar);
     }
 }
 

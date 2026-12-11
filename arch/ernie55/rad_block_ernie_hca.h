@@ -271,26 +271,29 @@ struct ErnieHca {
         head_sharded = sp.heads;
         head_alias = head_alias_ok(g, c.block);
         local_heads_1 = head_alias ? kHeads / sp.aw : kHeads;
+        const bool i8_kv = g.kv_dtype && !std::strcmp(g.kv_dtype, "i8");
+        const char* kvd = i8_kv ? "i8" : "bf16";
+        const uint32_t kv_dt = i8_kv ? RAD_I8 : RAD_BF16;
         if (attn_zero) {
             ring_cap = c.ratio > 0 ? (c.ratio + g.max_spec) : 0;
-            auto decl_bs = [&](int64_t bs, int64_t hd) {
+            auto decl_bs = [&](int64_t bs, int64_t hd, const char* dt) {
                 return rw(b, RAD_OP(b, "kv_store",
                                     RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", hd),
                                                RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
-                                               RAD_STR("kv_dtype", "bf16")),
+                                               RAD_STR("kv_dtype", dt)),
                                     RAD_NOWEIGHTS),
                           {}, {});
             };
             if (!out_caches->raw) {
                 RadKVGroupDecl d{};
                 d.kind = RAD_KV_WINDOW;
-                d.dtype = RAD_BF16;
+                d.dtype = kv_dt;
                 d.n_head_kv = 1;
                 d.head_dim = kHeadDim / 2;
                 d.window = c.window;
                 out_caches->raw = rad_decl_kv_group(b, nm.f("kv_hca_raw"), &d);
                 if (!out_caches->raw) return RAD_E_INVAL;
-                if (!decl_bs(kRawBlock, kHeadDim / 2)) return RAD_E_INVAL;
+                if (!decl_bs(kRawBlock, kHeadDim / 2, kvd)) return RAD_E_INVAL;
             }
             RAD_ARCH_TRY(rad_bind_layer_kv(b, l, out_caches->raw));
             if (c.ratio > 0) {
@@ -314,7 +317,7 @@ struct ErnieHca {
                     out_caches->comp = rad_decl_kv_group(b, nm.f("kv_hca_comp"), &d);
                     if (!out_caches->comp) return RAD_E_INVAL;
                     RAD_ARCH_TRY(rad_kv_group_dense_read(b, out_caches->comp));
-                    if (!decl_bs(c.ratio, 2)) return RAD_E_INVAL;
+                    if (!decl_bs(c.ratio, 2, "bf16")) return RAD_E_INVAL;
                 }
                 RAD_ARCH_TRY(rad_bind_layer_kv(b, l, out_caches->comp));
             }
@@ -486,7 +489,7 @@ struct ErnieHca {
         if (!out_caches->raw) {
             RadKVGroupDecl d{};
             d.kind = RAD_KV_WINDOW;
-            d.dtype = RAD_BF16;
+            d.dtype = kv_dt;
             d.n_head_kv = 1;
             d.head_dim = kHeadDim / 2; /* row 512 = 2 * 256 */
             d.window = c.window;
@@ -499,7 +502,7 @@ struct ErnieHca {
                          RAD_OP(b, "kv_store",
                                 RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", kHeadDim / 2),
                                            RAD_INT("n_head_kv", 1), RAD_INT("block_size", kRawBlock),
-                                           RAD_STR("kv_dtype", "bf16")),
+                                           RAD_STR("kv_dtype", kvd)),
                                 RAD_NOWEIGHTS),
                          { w.k_raw }, {});
         if (!op_kv_store || rad_kv_block_size(b, out_caches->raw) != kRawBlock)
@@ -879,6 +882,11 @@ struct ErnieHca {
                                     { nm.ckpt("%s.o_proj.weight", ckpt_attn) },
                                     w.gated, w.out, 0, {}, odim_lo, odim_hi));
 
+        /* Exclude the KV-store and compressor scratch planes from sharing with the Query arm so
+         * Ctx::haz_mark emits unordered launches across QKV and compressor stages without aliasing. */
+        for (rad_buf v : { w.kv_tmp, w.k_raw, w.comp_kg, w.stage, w.page, w.bpos, w.nc })
+            if (v) RAD_ARCH_TRY(rad_buf_concurrent(b, v));
+
         caches = *out_caches;
         return RAD_OK;
     }
@@ -944,8 +952,22 @@ struct ErnieHca {
         const rad_buf ao_b = use_alias ? w.attn_out_1 : w.attn_out;
         const rad_buf omix_b = use_alias ? w.o_mix_1 : w.o_mix;
 
-        /* Query projection + norm + RoPE */
+        const auto* compb = c.ratio > 0 ? kv_batch(batch, caches.comp) : nullptr;
+        const auto* st = c.ratio > 0 ? kv_batch(batch, caches.state) : nullptr;
+        if (c.ratio > 0 && (!compb || !st || !compb->block_table || !st->state_index)) {
+            rad_step_fail(ctx, "ernie_hca: missing comp or state KV batch");
+            return;
+        }
+        const int64_t work =
+            c.ratio > 0 ? std::max<int64_t>(1, std::min(max_work, T / c.ratio + S)) : 0;
+        const int64_t s_pitch =
+            (c.ratio > 0 && st->state_index_pitch > 0) ? st->state_index_pitch : 1;
+
+        /* Interleave the independent KV-store and compressor stages behind the 3 ordered Query
+         * stages (q_nq -> q_up -> op_q_norm_rope) over non-aliased buffers so Ctx::haz_mark emits
+         * unordered AQL dispatches before op_attn drains everything. */
         const bool qkv_fused = !c.calib_skip_kv_store && op_qkv_multi && T <= kMultiMaxM;
+        const bool do_kv = !c.calib_skip_kv_store;
         if (qkv_fused) {
             RAD_ISSUE_N(ctx, op_qkv_multi, T,
                         brows(w.in.q8, T), brows(w.in.s8, T),
@@ -959,30 +981,39 @@ struct ErnieHca {
             q_down.step(ctx, w.in, w.q_a_raw, T);
         }
         q_nq.step(ctx, T, w_q_norm, w.q_a_raw, w.c_q);
-        (use_alias ? q_up_1 : q_up).step(ctx, w.c_q, q_raw_b, T);
-        if (const rad_op qnr = use_alias ? op_q_norm_rope_1 : op_q_norm_rope) {
-            RAD_ISSUE_N(ctx, qnr, T, brows(q_raw_b, T), rope_pos1(batch, T), brows(q_b, T));
-        } else {
-            RAD_ISSUE_N(ctx, use_alias ? op_q_norm_p_1 : op_q_norm_p, T * nh,
-                        brows(q_raw_b, T), brows(q_b, T));
-            RAD_ISSUE_N(ctx, use_alias ? op_q_rope_1 : op_q_rope, T, brows(q_b, T), rope_pos1(batch, T));
-        }
-
-        /* Raw KV projection + norm + RoPE + raw window store */
-        if (!c.calib_skip_kv_store) store_kv(ctx, batch, qkv_fused);
-
-        /* Compressor + HCA attention */
-        if (c.ratio > 0) {
-            const auto* compb = kv_batch(batch, caches.comp);
-            const auto* st = kv_batch(batch, caches.state);
-            if (!compb || !st || !compb->block_table || !st->state_index) {
-                rad_step_fail(ctx, "ernie_hca: missing comp or state KV batch");
-                return;
+        if (do_kv) {
+            if (qkv_fused) {
+                if (op_kv_norm_rope_store) {
+                    RAD_ISSUE_N(ctx, op_kv_norm_rope_store, T,
+                                brows(w.kv_tmp, T), RAD_W(w_kv_norm), rope_pos1(batch, T),
+                                praw(rawb->slot_mapping, RAD_I32, T), kv_cache(caches.raw, layer));
+                } else {
+                    RAD_ISSUE_N(ctx, op_kv_norm, T, brows(w.kv_tmp, T), RAD_W(w_kv_norm),
+                                brows(w.k_raw, T));
+                }
+            } else {
+                kv_proj.step(ctx, w.in, w.kv_tmp, T);
             }
-            const int64_t work = std::max<int64_t>(1, std::min(max_work, T / c.ratio + S));
-            const int64_t s_pitch = st->state_index_pitch > 0 ? st->state_index_pitch : 1;
+        }
+        if (c.ratio > 0) comp_proj.step(ctx, w.in, w.comp_kg, T);
 
-            comp_proj.step(ctx, w.in, w.comp_kg, T);
+        (use_alias ? q_up_1 : q_up).step(ctx, w.c_q, q_raw_b, T);
+        if (do_kv) {
+            if (qkv_fused) {
+                if (!op_kv_norm_rope_store)
+                    RAD_ISSUE_N(ctx, op_k_rope, T, brows(w.k_raw, T), rope_pos1(batch, T));
+            } else {
+                if (op_kv_norm_rope_store) {
+                    RAD_ISSUE_N(ctx, op_kv_norm_rope_store, T,
+                                brows(w.kv_tmp, T), RAD_W(w_kv_norm), rope_pos1(batch, T),
+                                praw(rawb->slot_mapping, RAD_I32, T), kv_cache(caches.raw, layer));
+                } else {
+                    RAD_ISSUE_N(ctx, op_kv_norm, T, brows(w.kv_tmp, T), RAD_W(w_kv_norm),
+                                brows(w.k_raw, T));
+                }
+            }
+        }
+        if (c.ratio > 0) {
             RAD_ISSUE_N(ctx, op_work, T,
                         brows(w.comp_kg, T),
                         praw(batch->positions, RAD_I32, T),
@@ -995,6 +1026,20 @@ struct ErnieHca {
                         brows(w.page, work),
                         brows(w.bpos, work),
                         brows(w.nc, S));
+        }
+
+        if (const rad_op qnr = use_alias ? op_q_norm_rope_1 : op_q_norm_rope) {
+            RAD_ISSUE_N(ctx, qnr, T, brows(q_raw_b, T), rope_pos1(batch, T), brows(q_b, T));
+        } else {
+            RAD_ISSUE_N(ctx, use_alias ? op_q_norm_p_1 : op_q_norm_p, T * nh,
+                        brows(q_raw_b, T), brows(q_b, T));
+            RAD_ISSUE_N(ctx, use_alias ? op_q_rope_1 : op_q_rope, T, brows(q_b, T),
+                        rope_pos1(batch, T));
+        }
+        if (do_kv && !op_kv_norm_rope_store && !qkv_fused)
+            RAD_ISSUE_N(ctx, op_k_rope, T, brows(w.k_raw, T), rope_pos1(batch, T));
+
+        if (c.ratio > 0) {
             RAD_ISSUE_N(ctx, op_comp, work,
                         brows(w.stage, work * c.ratio),
                         RAD_W(w_ape),
@@ -1023,7 +1068,16 @@ struct ErnieHca {
                             kv_cache(caches.state, layer),
                             praw2(st->state_index, RAD_I32, S, s_pitch));
             }
+        }
+        if (do_kv && !op_kv_norm_rope_store) {
+            RAD_ISSUE_N(ctx, op_kv_store, T,
+                        bcol(w.k_raw, 0, kHeadDim / 2, T),
+                        bcol(w.k_raw, kHeadDim / 2, kHeadDim / 2, T),
+                        praw(rawb->slot_mapping, RAD_I32, T),
+                        kv_cache(caches.raw, layer));
+        }
 
+        if (c.ratio > 0) {
             RAD_ISSUE_N(ctx, use_alias ? op_attn_1 : op_attn, T,
                         brows(q_b, T),
                         kv_cache(caches.comp, layer),
