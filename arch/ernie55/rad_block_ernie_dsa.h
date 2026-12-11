@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 namespace rad {
 namespace arch {
@@ -119,9 +120,19 @@ struct ErnieDsa {
     rad_op op_vha_partial_1 = 0, op_vha_finish_1 = 0, op_part_ar_1 = 0, op_fill_1 = 0;
     rad_op op_vha_finish_gate_hq = 0, op_vha_finish_gate_hq_1 = 0;
 
+    static int64_t score_max_bytes() {
+        static const int64_t val = []() -> int64_t {
+            const char* s = std::getenv("RADIANCE_DSA_SCORE_MIB");
+            if (!s || !*s) return 64LL << 20;
+            const long long v = std::strtoll(s, nullptr, 10);
+            return (v >= 16 && v <= 512) ? (v << 20) : (64LL << 20);
+        }();
+        return val;
+    }
+
     static int64_t plane_rows(const Geom& g) {
         const int64_t c = ((g.max_ctx + kKvBlock - 1) / kKvBlock) * kKvBlock;
-        return std::max<int64_t>(1, kScoreMaxBytes / std::max<int64_t>(1, c * (int64_t)sizeof(float)));
+        return std::max<int64_t>(1, score_max_bytes() / std::max<int64_t>(1, c * (int64_t)sizeof(float)));
     }
 
     static void score_bounds(const Geom& g, int64_t* cols, int64_t* rows) {
