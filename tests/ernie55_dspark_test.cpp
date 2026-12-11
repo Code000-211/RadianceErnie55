@@ -162,10 +162,10 @@ TEST(ernie55_dspark_declares_the_block_drafter_its_taps_and_window_group) {
         CHECK_EQ(b.drafter.proposal, (rad_buf)(tok - b.bufs.data() + 1));
         CHECK_EQ(tok->d.shape[1], 7);
 
-        /* The taps: PERSIST [T, 3 * 4096], one mhc_contract a tapped layer. */
+        /* The taps: TRANSIENT [T, 3 * 4096] under default PERSIST_SHRINK, one mhc_contract a tapped layer. */
         const RecBuf* taps = find_b(b, "draft_taps");
         REQUIRE(taps);
-        CHECK_EQ(taps->d.kind, (int)RAD_BUF_PERSIST);
+        CHECK_EQ(taps->d.kind, (int)RAD_BUF_TRANSIENT);
         CHECK_EQ(taps->d.shape[0], 256);
         CHECK_EQ(taps->d.shape[1], 3 * 4096);
         CHECK_EQ(count_op(b, "mhc_contract"), 3);
@@ -202,11 +202,11 @@ TEST(ernie55_dspark_declares_the_block_drafter_its_taps_and_window_group) {
         CHECK_EQ(bound.size(), (size_t)3);
         for (int l : { 43, 44, 45 }) CHECK(std::count(bound.begin(), bound.end(), l) == 1);
 
-        /* Collectives: the trunk's 43 (plus 43 M==1 head-alias part_ar at TP3), the query
-         * embedding's and the stages' three latent all-reduces; the walk's one gather. At TP3 the
-         * trunk's and the stages' attention outputs add one shared all-reduce each. */
-        CHECK_EQ(count_op(b, "all_reduce"), world == 3 ? 92 : world > 1 ? 47 : 0);
-        CHECK_EQ(count_op(b, "all_gather"), world > 1 ? 1 : 0);
+        /* Collectives: the trunk's 43 (plus 43 M==1 head-alias part_ar at TP3, or 42 overlap ar at
+         * TP2/TP4 with pipe_on), the query embedding's and the stages' three latent all-reduces;
+         * the walk's one gather (plus 12 DSA slots/len gathers at world > 1). */
+        CHECK_EQ(count_op(b, "all_reduce"), world == 3 ? 92 : world > 1 ? 89 : 0);
+        CHECK_EQ(count_op(b, "all_gather"), world > 1 ? 13 : 0);
 
         /* The stages' experts are this rank's expert-parallel window. */
         int64_t eb = 0, ne = 0;
@@ -419,10 +419,18 @@ TEST(ernie55_dspark_query_pass_runs_three_stages_and_the_walk_in_order) {
             const long fpost = find_issue(b, c, "mhc_post", (size_t)topk);
             REQUIRE(fpost >= 0);
             CHECK_EQ(c.issues[(size_t)fpost].op, st.ffn_hc.op_post);
-            int64_t want_eb = 0, want_ne = 0;
-            REQUIRE_EQ(ernie55::ep_split(rank, world, nullptr, &want_eb, &want_ne), RAD_OK);
-            CHECK_EQ(st.moe.cfg.expert_base, want_eb);
-            CHECK_EQ(st.moe.cfg.n_expert, want_ne);
+            if (world == 2 || world == 4) {
+                const int64_t wf = 2048 / world;
+                CHECK_EQ(st.moe.cfg.expert_base, (int64_t)0);
+                CHECK_EQ(st.moe.cfg.n_expert, (int64_t)512);
+                CHECK_EQ(st.moe.cfg.ff_lo, (int64_t)rank * wf);
+                CHECK_EQ(st.moe.cfg.ff_hi, (int64_t)(rank + 1) * wf);
+            } else {
+                int64_t want_eb = 0, want_ne = 0;
+                REQUIRE_EQ(ernie55::ep_split(rank, world, nullptr, &want_eb, &want_ne), RAD_OK);
+                CHECK_EQ(st.moe.cfg.expert_base, want_eb);
+                CHECK_EQ(st.moe.cfg.n_expert, want_ne);
+            }
             p = (size_t)fpost + 1;
         }
         CHECK_EQ(v[p++], std::string("mhc_head"));
@@ -746,6 +754,45 @@ TEST(ernie55_dspark_stages_take_the_int8_arm_with_iqr_experts) {
     b.encs.insert(b.encs.begin(), { "blk.44.ffn_gate_up_exps", rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32) });
     RadBuildCtx ctx = dspark_ctx(0, 1);
     CHECK_EQ(stderr_of_rc([&] { return ernie55::declare(&b, mk.meta(), &ctx); }), RAD_E_DTYPE);
+}
+
+TEST(ernie55_dspark_context_span_is_stateless_for_passtape) {
+    RadBatch b_dec{};
+    b_dec.n_tok = 200;
+    b_dec.n_seq = 1;
+    b_dec.ckpt_cut = 0;
+    b_dec.n_checkpoints = 0;
+    int64_t r0 = -1, rn = -1;
+    rad::arch::ErnieDspark::context_span(&b_dec, &r0, &rn);
+    CHECK_EQ(r0, (int64_t)200 - rad::arch::ErnieDspark::kContextKeep);
+    CHECK_EQ(rn, rad::arch::ErnieDspark::kContextKeep);
+
+    RadBatch b_ck = b_dec;
+    b_ck.ckpt_cut = 100;
+    rad::arch::ErnieDspark::context_span(&b_ck, &r0, &rn);
+    CHECK_EQ(r0, (int64_t)0);
+    CHECK_EQ(rn, (int64_t)200);
+
+    MetaKV mk = dspark_meta();
+    RadBuilder b;
+    dspark_encs(b);
+    RadBuildCtx ctx = dspark_ctx(0, 1);
+    REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+    auto trunk_ck = kit(b, { 1 }, { 16 });
+    trunk_ck->b.ckpt_cut = 8;
+    int32_t ck_cu[3] = { 0, 8, 17 };
+    trunk_ck->b.ckpt_cu = ck_cu;
+    auto cp1 = context_pass(b, *trunk_ck);
+
+    auto trunk_plain = kit(b, { 1 }, { 16 });
+    auto cp2 = context_pass(b, *trunk_plain);
+    auto ctxs1 = run_passes(b, ernie55::step, { trunk_ck.get(), cp1.get() }, 0, 1);
+    auto ctxs2 = run_passes(b, ernie55::step, { trunk_plain.get(), cp2.get() }, 0, 1);
+    CHECK_PASSES(b, ctxs1);
+    CHECK_PASSES(b, ctxs2);
+    /* Context pass is stateless across prior trunk ckpt_cut (PassTape-invariant). */
+    CHECK_EQ(ctxs1[1]->issues.size(), ctxs2[1]->issues.size());
 }
 
 RAD_TEST_MAIN()

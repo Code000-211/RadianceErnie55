@@ -266,8 +266,8 @@ TEST(ernie_dsa_declares_caches_split_kva_neox_before_wht_and_chunked_scoring) {
 
     const RecBuf* sbuf = find_b(b, "dsa.scores");
     REQUIRE(sbuf);
-    CHECK(sbuf->d.shape[0] * sbuf->d.shape[1] * 4LL <= ErnieDsa::kScoreMaxBytes);
-    CHECK_EQ(sbuf->d.shape[0], 512);
+    CHECK(sbuf->d.shape[0] * sbuf->d.shape[1] * 4LL <= ErnieDsa::score_max_bytes());
+    CHECK_EQ(sbuf->d.shape[0], 128);
 
     ErnieDsa dsa{};
     ErnieDsa::Caches caches{};
@@ -292,7 +292,7 @@ TEST(ernie_dsa_declares_caches_split_kva_neox_before_wht_and_chunked_scoring) {
     CHECK_EQ(rad_kv_block_size(&b, caches.index), 16);
 
     CHECK_EQ(count_op(b, "all_reduce"), 0);
-    CHECK_EQ(count_op(b, "all_gather"), 0);
+    CHECK_EQ(count_op(b, "all_gather"), 2);
 
     const RecMap* mlat = find_map(b, "blk.7.attn_kv_a_lat.weight");
     const RecMap* mrope = find_map(b, "blk.7.attn_kv_a_rope.weight");
@@ -305,7 +305,27 @@ TEST(ernie_dsa_declares_caches_split_kva_neox_before_wht_and_chunked_scoring) {
     REQUIRE(wrope);
     CHECK_EQ(wrope->d.dtype, (uint32_t)RAD_BF16);
 
+    /* Small prompts (<= 2176) take all tokens directly without running indexer scoring. */
+    {
+        auto kt = kit(b, {}, { 768 });
+        RadCtx ct;
+        ct.b = &b;
+        ct.batch = &kt->b;
+        ti.issue(&ct, 768);
+        dsa.step(&ct, &kt->b);
+        CHECK(ct.step_fail.empty());
+        CHECK_LINT(b, &ct);
+        int nt_score = 0, nt_select = 0;
+        for (const auto& op : issued_ops(b, ct)) {
+            nt_score += (op == "dsa_token_score");
+            nt_select += (op == "dsa_token_select");
+        }
+        CHECK_EQ(nt_score, 0);
+        CHECK_EQ(nt_select, 6);
+    }
+
     auto k1 = kit(b, {}, { 768 });
+    k1->b.max_ctx_len = 2560;
     RadCtx c1;
     c1.b = &b;
     c1.batch = &k1->b;
@@ -333,8 +353,8 @@ TEST(ernie_dsa_declares_caches_split_kva_neox_before_wht_and_chunked_scoring) {
             else k_wht_idx = i;
         }
     }
-    CHECK_EQ(n_score, 2);
-    CHECK_EQ(n_select, 2);
+    CHECK_EQ(n_score, 3);
+    CHECK_EQ(n_select, 3);
     int n_cast = 0;
     for (const auto& op : ops) n_cast += (op == "cast");
     CHECK_EQ(n_cast, 0);
@@ -342,6 +362,7 @@ TEST(ernie_dsa_declares_caches_split_kva_neox_before_wht_and_chunked_scoring) {
     CHECK(k_rope_idx >= 0 && k_wht_idx > k_rope_idx);
 
     auto k2 = kit(b, {}, { 384, 384 });
+    k2->b.max_ctx_len = 2560;
     RadCtx c2;
     c2.b = &b;
     c2.batch = &k2->b;
@@ -359,10 +380,10 @@ TEST(ernie_dsa_declares_caches_split_kva_neox_before_wht_and_chunked_scoring) {
         n_fill2 += (ops2[i] == "fill");
         n_add2 += (ops2[i] == "add");
     }
-    CHECK_EQ(n_score2, 2);
-    CHECK_EQ(n_select2, 2);
+    CHECK_EQ(n_score2, 6);
+    CHECK_EQ(n_select2, 6);
     CHECK_EQ(n_fill2, 1);
-    CHECK_EQ(n_add2, 1);
+    CHECK_EQ(n_add2, 5);
 
     /* A sizing declare at a smaller max_tok, given the real one, declares the same graph. */
     RadBuilder bs;
@@ -491,6 +512,67 @@ TEST(ernie_hca_interleaves_kv_and_compressor_unordered_and_supports_i8_kv) {
                   idx_attn > idx_tail);
             CHECK(n_unord >= 4);
         }
+    }
+}
+
+TEST(ernie_hca_and_dsa_skip_dead_x_and_inplace_q_when_requested) {
+    {
+        RadBuilder b;
+        ernie_attn_encs(b);
+        Names nm("");
+        Geom g = attn_geom(2, 0, 256, 4096);
+        g.attn_shard = 1;
+        ErnieHca::Config cfg{};
+        cfg.ratio = 128;
+        cfg.window = 128;
+        TestInput ti = make_in(b, nm, g, 4096);
+        ErnieHca::Wire w{};
+        w.in = ti.in;
+        w.out = decl_b(&b, "out", RAD_BF16, { g.max_tok, 4096 });
+        REQUIRE_EQ(ErnieHca::declare_wire(&b, nm, g, cfg, &w, "blk.0.hca", true), RAD_OK);
+        CHECK_EQ(w.q_raw, w.q);
+        CHECK_EQ(w.o_mix, (rad_buf)0);
+        CHECK_EQ(w.gated.x, (rad_buf)0);
+        ErnieHca hca{};
+        ErnieHca::Caches caches{};
+        hca.ar_overlap = 1;
+        REQUIRE_EQ(hca.declare(&b, nm, g, 0, cfg, w, "model.layers.0.self_attn", &caches), RAD_OK);
+        auto k = kit(b, {}, { 32 });
+        RadCtx ctx;
+        ctx.b = &b;
+        ctx.batch = &k->b;
+        ti.issue(&ctx, 32);
+        hca.step(&ctx, &k->b);
+        CHECK(ctx.step_fail.empty());
+        CHECK_LINT(b, &ctx);
+        check_schemas(b, ctx);
+    }
+    {
+        RadBuilder b;
+        ernie_attn_encs(b);
+        Names nm("");
+        Geom g = attn_geom(2, 0, 256, 4096);
+        g.attn_shard = 1;
+        TestInput ti = make_in(b, nm, g, 4096);
+        ErnieDsa::Wire w{};
+        w.in = ti.in;
+        w.out = decl_b(&b, "out", RAD_BF16, { g.max_tok, 4096 });
+        REQUIRE_EQ(ErnieDsa::declare_wire(&b, nm, g, &w, 256, "blk.7.dsa", true), RAD_OK);
+        CHECK_EQ(w.o_mix, (rad_buf)0);
+        CHECK_EQ(w.gated.x, (rad_buf)0);
+        ErnieDsa dsa{};
+        ErnieDsa::Caches caches{};
+        dsa.ar_overlap = 1;
+        REQUIRE_EQ(dsa.declare(&b, nm, g, 7, w, "model.layers.7.self_attn", &caches), RAD_OK);
+        auto k = kit(b, {}, { 32 });
+        RadCtx ctx;
+        ctx.b = &b;
+        ctx.batch = &k->b;
+        ti.issue(&ctx, 32);
+        dsa.step(&ctx, &k->b);
+        CHECK(ctx.step_fail.empty());
+        CHECK_LINT(b, &ctx);
+        check_schemas(b, ctx);
     }
 }
 

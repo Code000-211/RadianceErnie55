@@ -1,0 +1,136 @@
+name: radmath + radisa CPU CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: radmath-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  radmath-z3-and-priors:
+    name: radmath Z3 Proofs & R9700 Priors
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout RadianceErnie55
+        uses: actions/checkout@v4
+        with:
+          path: radiance
+          fetch-depth: 0
+
+      - name: Checkout radiance-rdna4-isa-suite
+        uses: actions/checkout@v4
+        with:
+          repository: Code000-211/radiance-rdna4-isa-suite
+          path: radiance-rdna4-isa-suite
+          fetch-depth: 1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install z3-solver lightgbm numpy pyyaml
+
+      - name: Run radmath.libr4d_audit (17/17 proofs) & R9700 config prior audit
+        run: |
+          bash radiance/scripts/ci/run_radmath_ci.sh \
+            --stage 1 \
+            --radiance-dir "${{ github.workspace }}/radiance" \
+            --suite-dir "${{ github.workspace }}/radiance-rdna4-isa-suite" \
+            --python "$(which python3)" \
+            --out-dir /tmp/radmath-ci-stage1
+
+  radisa-gfx12-isa-gate:
+    name: radisa GFX1201 CPU ISA Gate & LightGBM SoL
+    runs-on: ubuntu-latest
+    container:
+      image: rocm/dev-ubuntu-24.04
+    steps:
+      - name: Checkout RadianceErnie55
+        uses: actions/checkout@v4
+        with:
+          path: radiance
+          fetch-depth: 0
+
+      - name: Checkout radiance-rdna4-isa-suite
+        uses: actions/checkout@v4
+        with:
+          repository: Code000-211/radiance-rdna4-isa-suite
+          path: radiance-rdna4-isa-suite
+          fetch-depth: 1
+
+      - name: Set up Python venv (z3, lightgbm, numpy, pyyaml)
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq python3-venv python3-pip git >/dev/null
+          python3 -m venv /tmp/radmath-venv
+          /tmp/radmath-venv/bin/pip install --quiet --upgrade pip
+          /tmp/radmath-venv/bin/pip install --quiet z3-solver lightgbm numpy pyyaml
+
+      - name: Compile changed .hip units to GFX1201 ASM & run radisa + LightGBM SoL gate
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          git config --global --add safe.directory '*'
+          BASE_REF="${PR_BASE_SHA:-${PUSH_BEFORE_SHA:-}}"
+          if [[ "${BASE_REF}" =~ ^0+$ ]]; then
+            BASE_REF=""
+          fi
+          EXTRA_FLAGS=()
+          if [[ "${EVENT_NAME}" == "pull_request" && -n "${BASE_REF}" ]]; then
+            # Always run smoke check if CI scripts themselves changed; otherwise skip cleanly when no .hip/.h changed
+            if ! git -C "${{ github.workspace }}/radiance" diff --name-only "${BASE_REF}...HEAD" | grep -qE '^(scripts/ci/|\.github/workflows/radmath-ci\.yml)'; then
+              EXTRA_FLAGS+=(--skip-if-unchanged)
+            fi
+          fi
+          bash radiance/scripts/ci/run_radmath_ci.sh \
+            --stage 2 \
+            --radiance-dir "${{ github.workspace }}/radiance" \
+            --suite-dir "${{ github.workspace }}/radiance-rdna4-isa-suite" \
+            --python /tmp/radmath-venv/bin/python \
+            --base-ref "${BASE_REF}" \
+            --out-dir /tmp/radmath-ci-stage2 \
+            "${EXTRA_FLAGS[@]}"
+
+      - name: Upload radisa ISA JSON report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: radisa-gfx1201-report
+          path: /tmp/radmath-ci-stage2/isa/radisa_pr_report.json
+          if-no-files-found: ignore
+
+  cpu-schema-and-arch-tests:
+    name: CPU Schema, Arch & Core CTests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout RadianceErnie55
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build tools (cmake, ninja)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build pkg-config >/dev/null
+
+      - name: Configure, build & run CPU schema/arch/core/emu tests
+        run: |
+          bash scripts/ci/run_radmath_ci.sh \
+            --stage 3 \
+            --radiance-dir "${{ github.workspace }}" \
+            --build-dir "${{ github.workspace }}/build-cpu-ci"

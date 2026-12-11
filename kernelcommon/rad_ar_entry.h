@@ -507,12 +507,17 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
      * grown slot would carry a shard pair wider than the slot it grew to. */
     in->window = (long)cap_numel;
 #if RAD_AR_EXTENDED
-    /* A two-rank bf16 slot over P2P also holds the coded form of its largest message (the fused
-     * writes' coded push, r4d_ar_oneshot_2rank_exact.hip): 16.125 bytes a 16-byte word, 1/128
-     * more than the message. */
-    if (world == 2 && dtype_code == 0 && !host) {
-        const long coded = align16(RAD_AR_FN(ar_coded2_bytes)(in->slot_bytes / 16));
+    /* A two-rank bf16 slot (P2P or host mailbox) also holds the coded form of its largest message
+     * (both the fused writes' r4d_arc2_* and standalone oneshot coded_u4: 16.125 B/int4 + chunk
+     * rounding). For fp16, ensure at least one wht12 chunk fits. */
+    if (world == 2 && dtype_code == 0) {
+        const long coded_arc2 = align16(RAD_AR_FN(ar_coded2_bytes)(in->slot_bytes / 16));
+        const long coded_u4   = align16(r4d_ar_coded_u4_2rank_bytes((long)cap_numel));
+        const long coded      = coded_arc2 > coded_u4 ? coded_arc2 : coded_u4;
         if (coded > in->slot_bytes) in->slot_bytes = coded;
+    } else if (world == 2 && dtype_code == 1) {
+        const long wht12_b = align16(r4d_ar_wht12_2rank_bytes((long)cap_numel));
+        if (wht12_b > in->slot_bytes) in->slot_bytes = wht12_b;
     }
 #endif
     in->slot16 = in->slot_bytes / 16;
@@ -1471,6 +1476,46 @@ extern "C" int RAD_AR_FN(rad_ar_gather_8rank)(const RadArgs* a, RadStream s) {
  * the cap for a windowed one. */
 static inline long ar_window_elems(const ArInst* in) { return in->window; }
 
+#if RAD_AR_EXTENDED
+/* 2-rank coded_u4 lossless crossover & opt-in/out controls:
+ *   RADIANCE_AR2_CODEC=auto|coded_u4|off  (default: auto -> coded_u4 at >= min_bytes)
+ *   RADIANCE_AR2_CODEC_MIN_BYTES=<bytes>  (default: 65536 = 64 KiB for auto, 0 for coded_u4)
+ *   RADIANCE_AR2_WHT_BITS=6|12            (default: 6; 12 selects zero-spill wht12 on lossy wire) */
+static int ar2_codec_mode() {
+    static const int mode = []() {
+        const char* s = std::getenv("RADIANCE_AR2_CODEC");
+        if (!s || !*s || std::strcmp(s, "auto") == 0) return 1;
+        if (std::strcmp(s, "coded_u4") == 0 || std::strcmp(s, "on") == 0 || std::strcmp(s, "1") == 0)
+            return 2;
+        if (std::strcmp(s, "off") == 0 || std::strcmp(s, "0") == 0 ||
+            std::strcmp(s, "none") == 0 || std::strcmp(s, "plain") == 0)
+            return 0;
+        return 1;
+    }();
+    return mode;
+}
+static long long ar2_codec_min_bytes(int mode) {
+    static const long long min_b = []() -> long long {
+        const char* s = std::getenv("RADIANCE_AR2_CODEC_MIN_BYTES");
+        if (!s || !*s) return -1LL;
+        long long v = std::atoll(s);
+        return v >= 0 ? v : -1LL;
+    }();
+    if (min_b >= 0) return min_b;
+    return (mode == 2) ? 0LL : 65536LL;
+}
+static int ar2_wht_bits() {
+    static const int bits = []() {
+        const char* s = std::getenv("RADIANCE_AR2_WHT_BITS");
+        if (s && std::strcmp(s, "12") == 0) return 12;
+        const char* c = std::getenv("RADIANCE_AR2_CODEC");
+        if (c && std::strcmp(c, "wht12") == 0) return 12;
+        return 6;
+    }();
+    return bits;
+}
+#endif
+
 extern "C" int RAD_AR_FN(rad_ar_oneshot_2rank_exact)(const RadArgs* a, RadStream s) {
     ArCall c;
     int rc = ar_setup(a, &c, 0);
@@ -1482,6 +1527,30 @@ extern "C" int RAD_AR_FN(rad_ar_oneshot_2rank_exact)(const RadArgs* a, RadStream
         const long n = c.numel - off < wcap ? c.numel - off : wcap;
         const long e = c.in->esize;
 #if RAD_AR_EXTENDED
+        const int ar2_mode = ar2_codec_mode();
+        const long long msg_b = (long long)n * e;
+        if (ar2_mode != 0 && msg_b >= ar2_codec_min_bytes(ar2_mode) &&
+            RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&
+            r4d_ar_coded_u4_2rank_ok(n, c.in->dtype, c.in->slot_bytes)) {
+            RAD_AR_CFG_T cfgv;
+            RAD_AR_FN(cfg_ar)(a, &cfgv);
+            int c_nb = cfgv.nblocks > 0
+                           ? cfgv.nblocks
+                           : (RAD_AR_FN(geti_or)(a, "overlap", 0) == 1
+                                  ? c.nblocks
+                                  : nb_for((long)(msg_b / 16), 48));
+            if (c_nb > c.in->max_blocks) c_nb = c.in->max_blocks;
+            traffic_all(c.in, n, kTrCoded, 97, 128);
+            RAD_AR_TRY_BEGIN
+                r4d_ar_oneshot_2rank_coded_u4(
+                    c.in->peer_scratch[0], c.in->my_scratch,
+                    c.in->peer_flags[0], c.in->my_flags, c.in->my_seq,
+                    c.in->slot_bytes, c.inp + off * e, c.out + off * e, n,
+                    c.in->dtype, c.in->rank, (long)(uintptr_t)s, c_nb, c.nthreads,
+                    c.drain, c.acq, c.in->my_stage, ar_chain(a, n));
+            RAD_AR_TRY_END("ar_oneshot_2rank_coded_u4")
+            continue;
+        }
         traffic_all(c.in, n, kTrOneShot);
 #endif
         RAD_AR_TRY_BEGIN
@@ -1607,6 +1676,19 @@ extern "C" int RAD_AR_FN(rad_ar_oneshot_2rank_wht6)(const RadArgs* a, RadStream 
     }
 
 #if RAD_AR_EXTENDED
+    if (ar2_wht_bits() == 12 &&
+        r4d_ar_wht12_2rank_ok(c.numel, c.in->dtype, c.in->slot_bytes)) {
+        traffic_all(c.in, c.numel, kTrLossy, 49, 64);
+        RAD_AR_TRY_BEGIN
+            r4d_ar_oneshot_2rank_wht12(
+                c.in->peer_scratch[0], c.in->my_scratch,
+                c.in->peer_flags[0], c.in->my_flags, c.in->my_seq,
+                c.in->slot_bytes, c.inp, c.out, c.numel, c.in->dtype,
+                c.in->rank, (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
+                c.in->my_stage, ar_chain(a, c.numel));
+        RAD_AR_TRY_END("ar_oneshot_2rank_wht12")
+        return RAD_OK;
+    }
     traffic_all(c.in, c.numel, kTrLossy, 6, 8 * c.in->esize);
 #endif
     RAD_AR_TRY_BEGIN
