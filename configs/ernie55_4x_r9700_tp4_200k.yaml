@@ -12,6 +12,7 @@ models:
     checkpoint-interval: 8192
     kv-cache-dtype: i8
     placement: expert_tiered
+    draft-expert-placement: vram
     host-pool-mib: 32768
     copyless-residents: true
     weights-disk-tier: false

@@ -346,8 +346,8 @@ __global__ __launch_bounds__(128) void vha_postmix_wmma(
 
 /* ============================================================================ hca_compress */
 
-template <bool W_BF16>
-__global__ __launch_bounds__(512) void hca_compress_kernel(
+template <bool W_BF16, class CH = R4dUnchained>
+__device__ __forceinline__ void hca_compress_body(
     const uint16_t* __restrict__ kg, const float* __restrict__ ape,
     const void* __restrict__ w, const int32_t* __restrict__ page,
     const int32_t* __restrict__ pos, uint16_t* __restrict__ out,
@@ -434,6 +434,21 @@ __global__ __launch_bounds__(512) void hca_compress_kernel(
         dst[rot_off + 2 * i]     = f32_to_bf16(x0 * cs - x1 * sn);
         dst[rot_off + 2 * i + 1] = f32_to_bf16(x0 * sn + x1 * cs);
     }
+}
+
+template <bool W_BF16, class CH = R4dUnchained>
+__global__ __launch_bounds__(512) void hca_compress_kernel(
+    const uint16_t* __restrict__ kg, const float* __restrict__ ape,
+    const void* __restrict__ w, const int32_t* __restrict__ page,
+    const int32_t* __restrict__ pos, uint16_t* __restrict__ out,
+    int n, int ratio, int rot, int rot_off,
+    long kg_rs, long ape_rs, long w_ds, long pos_step, long out_ps, long out_pages,
+    float eps, float theta, float rscale, RadYarn yarn) {
+    if (CH::on) r4d_chain_wait();
+    hca_compress_body<W_BF16, CH>(kg, ape, w, page, pos, out, n, ratio, rot, rot_off,
+                                  kg_rs, ape_rs, w_ds, pos_step, out_ps, out_pages,
+                                  eps, theta, rscale, yarn);
+    if (CH::on) r4d_chain_done();
 }
 
 /* ============================================================================ hca_attn */
@@ -1363,26 +1378,28 @@ extern "C" int r4d_rad_hca_compress(const RadArgs* a, RadStream s) {
 
     const int thr = (int)std::min(512l, ((n + 31) / 32) * 32);
     const bool w_bf16 = is_bf16(w);
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+    const int32_t* page_p = page ? (const int32_t*)page->data : (const int32_t*)nullptr;
     if (w_bf16) {
-        hipLaunchKernelGGL(hca_compress_kernel<true>, dim3((unsigned)M), dim3((unsigned)thr), 0,
-                           (hipStream_t)s, (const uint16_t*)kg->data,
-                           (const float*)ape->data, w->data,
-                           page ? (const int32_t*)page->data : nullptr,
-                           (const int32_t*)pos->data, (uint16_t*)out->data,
-                           (int)n, (int)ratio, (int)rot, (int)rot_off,
-                           (long)kg->stride[0], (long)ape->stride[0], (long)w->stride[0],
-                           pos_step, out_ps, (long)out->shape[0], eps, theta, rscale, yarn);
-    } else {
-        hipLaunchKernelGGL(hca_compress_kernel<false>, dim3((unsigned)M), dim3((unsigned)thr), 0,
-                           (hipStream_t)s, (const uint16_t*)kg->data,
-                           (const float*)ape->data, w->data,
-                           page ? (const int32_t*)page->data : nullptr,
-                           (const int32_t*)pos->data, (uint16_t*)out->data,
-                           (int)n, (int)ratio, (int)rot, (int)rot_off,
-                           (long)kg->stride[0], (long)ape->stride[0], (long)w->stride[0],
-                           pos_step, out_ps, (long)out->shape[0], eps, theta, rscale, yarn);
+        return R4D_EMIT(s,
+                        (chain ? hca_compress_kernel<true, r4dchain>
+                               : hca_compress_kernel<true, R4dUnchained>),
+                        dim3((unsigned)M), dim3((unsigned)thr), 0,
+                        (const uint16_t*)kg->data, (const float*)ape->data,
+                        (const void*)w->data, page_p, (const int32_t*)pos->data,
+                        (uint16_t*)out->data, (int)n, (int)ratio, (int)rot, (int)rot_off,
+                        (long)kg->stride[0], (long)ape->stride[0], (long)w->stride[0],
+                        pos_step, out_ps, (long)out->shape[0], eps, theta, rscale, yarn);
     }
-    return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
+    return R4D_EMIT(s,
+                    (chain ? hca_compress_kernel<false, r4dchain>
+                           : hca_compress_kernel<false, R4dUnchained>),
+                    dim3((unsigned)M), dim3((unsigned)thr), 0,
+                    (const uint16_t*)kg->data, (const float*)ape->data,
+                    (const void*)w->data, page_p, (const int32_t*)pos->data,
+                    (uint16_t*)out->data, (int)n, (int)ratio, (int)rot, (int)rot_off,
+                    (long)kg->stride[0], (long)ape->stride[0], (long)w->stride[0],
+                    pos_step, out_ps, (long)out->shape[0], eps, theta, rscale, yarn);
 }
 
 extern "C" int64_t r4d_rad_hca_attn_scratch(const RadArgs* a) {

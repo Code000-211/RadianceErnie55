@@ -1727,12 +1727,14 @@ const std::vector<ConfigOpt>& config_opts() {
                 [](const Config& c) { return fmt("%.4g", c.expert_pin_top); }),
         opt_str_enum("--draft-expert-placement", "PLACEMENT",
                 "where a draft head's (MTP/DSpark) routed experts live.\n"
+                "                                    `vram` pins all drafter experts permanently resident on the card\n"
+                "                                    (heat and KV lending never demote them to PCIe).\n"
                 "                                    `host` pins them in the host pool before any strategy runs, read in\n"
                 "                                    place like a pooled expert: the drafter's experts fit beside a trunk\n"
                 "                                    that already fills the card, instead of the strategy having to make\n"
                 "                                    room on the card. `auto` (the default) leaves them to the strategy",
-                &Config::draft_expert_placement, { "auto", "host" },
-                "auto or host", &Config::draft_expert_placement_given),
+                &Config::draft_expert_placement, { "auto", "vram", "host" },
+                "auto, vram or host", &Config::draft_expert_placement_given),
         opt_flag("--live",
                 "the live view: cards, throughput, draft acceptance, the expert plane.\n"
                 "                                    Redirected it prints one greppable key=value line instead",

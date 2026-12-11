@@ -988,7 +988,7 @@ SHAPE_FN(router_ernie_topk) {
     if (M < 1 || ne < 1 || ne > 512 || k < 1 || k > ne) return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
     return Opd().t(D, { M, 2 * ne }).f32({ ne }).f32({ ne })
-        .idx({ M, k }, ne).t(D, { M, k }).finish("router_ernie_topk", operand, out);
+        .idx({ M, k }, ne).f32({ M, k }).finish("router_ernie_topk", operand, out);
 }
 SHAPE_ALIAS(swiglu_step, silu_mul)
 SHAPE_ALIAS(swiglu_oss, silu_mul)

@@ -30,14 +30,18 @@ Upstream `vha_postmix_wmma` was attached only to unsharded `vha_postmix` (`TP=1`
 | `vha_finish_gate_had_quant_i8g` (3-Op DSA) | `173.8 µs` → **`81.4 µs`** | **`2.14×`** | `98.9 µs` → **`45.8 µs`** | **`2.16×`** |
 | `vha_postmix_finish` (Standalone Ozaki3) | `219.6 µs` → **`189.9 µs`** | **`1.16×`** | `107.5 µs` → **`47.1 µs`** | **`2.28×`** |
 
-### 3. Full-Tape AQL Chaining (`r4dchain`) & LDS Conflict Elimination
-* **`libr4d/r4d_hca.hip`:**
-  * Added `r4dchain` device-barrier chaining to `attend_hca` and `merge_hca` (`hca_attn_bf16`), removing 37+ AQL barrier chain breaks per step.
+### 3. Direct-`BF16` 512-Thread ERNIE Router & Full-Tape AQL Chaining (`r4dchain`)
+* **`libgeneric/gen_router.hip` + `arch/ernie55/rad_block_ernie_moe.h` (Discovered via Live AQL Tape Import + Synthesized by `radmath`):**
+  * Eliminates **45 `unary_row_kernel<bf16 -> f32, GenUnchained>` launches and 45 AQL barrier chain breaks per draft+verify step** (`42` Trunk + `3` DSpark) under IQ8R (`gemm_nt_q` `RAD_BF16` router output) by feeding `w.router_y` directly into `router_ernie_topk` / `router_ernie_topk_scatter`.
+  * Upgrades `router_ernie_block_kernel` from `256` threads (2 experts/thread) to `radmath`'s R9700-ABBA winner (`512` threads = 1 expert/thread, `#pragma unroll 2`, `20` VGPRs, `16` waves/SIMD, **`1.58×` speedup**, `0` ULP / `0` bit-diffs).
+* **`libr4d/r4d_hca.hip` & `libr4d/r4d_mla.hip`:**
+  * Added `r4dchain` device-barrier chaining to `attend_hca`, `merge_hca` (`hca_attn_bf16`), `hca_compress_kernel` (`hca_compress_bf16`), and `project_absorb_rows` / `project_expand_rows` (`mla_project_bf16`), raising the live Trunk Verify PassTape (`2,200` records) chaining ratio to **`87.95%` (`1,935 / 2,200`)**.
   * Padded `sm_mix[64 * 65]` in `vha_postmix_f32` (`1.374×` verified on R9700) and added templated bank-conflict-free `kStride = 17` kernels for `vha_postmix_partial_f32` / `vha_postmix_finish_f32` (`TP=2` / `TP=4`).
 * **`libr4d/r4d_ernie_dsa.hip`:**
   * Added `r4dchain` chaining across `dsa_index_store_fp8`, `dsa_token_score_fp8`, `dsa_token_select_i32`, and `attend_mla_sparse` / `merge_mla_sparse` (`mla_attn_sparse_{bf16,i8}`).
-* **`libgeneric/gen_mhc.hip`:**
-  * Enabled `R = 2` LDS partial reduction fast-path for `4 <= rows < 32` (`M = 7, 8` speculative draft/verify steps).
+* **`libgeneric/gen_mhc.hip` & `core/place/planner.cpp`:**
+  * Enabled `R = 2` LDS partial reduction fast-path (`32` WGs saturating all `32` RDNA4 WGPs, verified optimal via 24-variant cold-GDDR6 ABBA sweep) for `4 <= rows < 32`.
+  * Added `--draft-expert-placement vram` (`{ "auto", "vram", "host" }`) for `TP=4` (`4× R9700`, `128 GiB` VRAM) while preserving dynamic `heat` balancing across all `4,403` movable slab slots under `auto` on `TP=2` (`2× R9700`, `64 GiB` VRAM).
 
 ## Build (`gfx1201`)
 
@@ -54,12 +58,12 @@ ninja -C build_gfx1201
 
 Measured on **2× AMD Radeon AI PRO R9700 (64 GiB VRAM total)** serving `ernie55-u21.rad` (`121.42 GiB`, `expert_tiered` + `copyless-residents` + `kv-cache-dtype: i8` + bundled DSpark block-7 drafter):
 
-| Workload (`c=1, 200k` Context) | Stock 2.9.0 | Decode Multi-Fuse (`1k`) | **WMMA Prefill + `4k` Chunk** | Total Gain vs Stock |
+| Workload (`c=1, 200k` Context) | Stock 2.9.0 | Decode Multi-Fuse (`1k`) | **WMMA `4k` + AQL-Tape Router/Chain** | Total Gain vs Stock |
 | :--- | :---: | :---: | :---: | :---: |
-| **Prefill `3.3k` (`3,302` tok) Median** | `522.9 tok/s` (`6.31 s`) | `533.4 tok/s` (`6.19 s`) | **`1,359.9 tok/s` (`2.43 s`, `1,428.2` peak)** | **`2.60×` (`+160.1%`)** |
-| **Prefill `6.6k` (`6,578` tok) Median** | `507.0 tok/s` (`12.98 s`) | `508.5 tok/s` (`12.94 s`) | **`1,370.3 tok/s` (`4.80 s`, `1,390.2` peak)** | **`2.70×` (`+170.3%`)** |
-| **Decode (`temp=0`) Peak / Mean** | `138.5` / `99.8 tok/s` | `139.2` / `94.4 tok/s` | **`147.2` / `101.0 tok/s`** (`0` bit-diff SHA) | **`+6.3%` peak** |
-| **Decode (`temp=1.0, p=0.95, k=20`) Peak / Mean** | `125.2` / `81.8 tok/s` | `123.4` / `97.3 tok/s` | **`130.8` / `92.7 tok/s`** | **`+13.3%` mean** |
+| **Prefill `3.3k` (`3,302` tok) Median / Peak** | `522.9 tok/s` (`6.31 s`) | `533.4 tok/s` (`6.19 s`) | **`1,343.4` / `1,437.4 tok/s` (`2.30 s` best)** | **`2.57×` med / `2.75×` peak** |
+| **Prefill `6.6k` (`6,578` tok) Median / Peak** | `507.0 tok/s` (`12.98 s`) | `508.5 tok/s` (`12.94 s`) | **`1,374.3` / `1,393.8 tok/s` (`4.72 s` best)** | **`2.71×` (`+171.1%`)** |
+| **Decode (`temp=0`) Peak / Mean** | `138.5` / `99.8 tok/s` | `139.2` / `94.4 tok/s` | **`149.2` / `102.0 tok/s`** (`0` bit-diff SHA) | **`+7.7%` peak** |
+| **Decode (`temp=1.0, p=0.95, k=20`) Peak / Mean** | `125.2` / `81.8 tok/s` | `123.4` / `97.3 tok/s` | **`131.6` / `94.0 tok/s`** | **`+14.9%` mean** |
 
 ## Recommended Configs (`TP=2` & `TP=4`, `c=1`, `200k` Context)
 

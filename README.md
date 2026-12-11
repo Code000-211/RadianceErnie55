@@ -8,10 +8,10 @@ Synthesized, formally verified via Z3 (`0` bit-diffs on Decode/Verify, exact **O
 
 | Workload (`ernie55-u21.rad`, `c=1`, `max-model-len: 200000`) | Stock Radiance 2.9.0 | **RadianceErnie55 (`TP=2` Optimal)** | Speedup |
 | :--- | :---: | :---: | :---: |
-| **Prefill `3.3k` (`3,302` tok) Median** | `522.9 tok/s` (`6.31 s`) | **`1,359.9 tok/s` (`2.43 s`, `1,428.2` peak)** | **`2.60×` (`+160.1%`)** |
-| **Prefill `6.6k` (`6,578` tok) Median** | `507.0 tok/s` (`12.98 s`) | **`1,370.3 tok/s` (`4.80 s`, `1,390.2` peak)** | **`2.70×` (`+170.3%`)** |
-| **Decode (`temp=0`) Peak / Mean** | `138.5` / `99.8 tok/s` | **`147.2` / `101.0 tok/s`** (`0` bit-diff SHA) | **`+6.3%` peak** |
-| **Decode (`temp=1.0, p=0.95, k=20`) Peak / Mean** | `125.2` / `81.8 tok/s` | **`130.8` / `92.7 tok/s`** | **`+13.3%` mean** |
+| **Prefill `3.3k` (`3,302` tok) Median / Peak** | `522.9 tok/s` (`6.31 s`) | **`1,343.4` / `1,437.4 tok/s` (`2.30 s` best)** | **`2.57×` med / `2.75×` peak** |
+| **Prefill `6.6k` (`6,578` tok) Median / Peak** | `507.0 tok/s` (`12.98 s`) | **`1,374.3` / `1,393.8 tok/s` (`4.72 s` best)** | **`2.71×` (`+171.1%`)** |
+| **Decode (`temp=0`) Peak / Mean** | `138.5` / `99.8 tok/s` | **`149.2` / `102.0 tok/s`** (`0` bit-diff SHA) | **`+7.7%` peak** |
+| **Decode (`temp=1.0, p=0.95, k=20`) Peak / Mean** | `125.2` / `81.8 tok/s` | **`131.6` / `94.0 tok/s`** | **`+14.9%` mean** |
 
 ---
 
@@ -35,6 +35,7 @@ models:
     checkpoint-interval: 4096
     kv-cache-dtype: i8
     placement: expert_tiered
+    draft-expert-placement: auto
     host-pool-mib: 112640
     copyless-residents: true
     weights-disk-tier: false
@@ -50,7 +51,7 @@ models:
 - **`max-num-batched-tokens: 4096` + `checkpoint-interval: 4096`:** Radiance splits prefill steps at the HCA linear-state `checkpoint-interval` (`2048` by default) *before* checking the token budget. Raising both together unlocks full `4096`-token WMMA prefill chunks (cutting PCIe expert streaming passes in half) while Radiance's multilevel arena automatically lends `4.01 GiB` back to the resident VRAM expert slab during Decode.
 - **`placement: expert_tiered` + `copyless-residents: true` + `host-pool-mib: 112640`:** Keeps `25.59 GiB`/card of trunk + hot experts in VRAM and pins the remaining `33.95 GiB`/rank of routed experts in host RAM (`0 B` disk tier, zero device-to-host eviction copies).
 - **`kv-cache-dtype: i8`:** Holds the entire `200,000`-token KV + HCA state pool in just **`1.03 GiB` VRAM per card**, maximizing resident VRAM experts.
-- **`num-speculative-tokens: 7` + `draft-hybrid: on` (no `ngram` sidecar):** Uses the bundled DSpark block-7 drafter without allocating multi-gigabyte host n-gram tables.
+- **`num-speculative-tokens: 7` + `draft-hybrid: on` + `draft-expert-placement: auto` (`vram` on `TP=4`):** Uses the bundled DSpark block-7 drafter without allocating multi-gigabyte host n-gram tables. On `2× R9700` (`64 GiB`), `auto` lets the `heat` engine dynamically balance all `4,403` movable VRAM slab slots across the joint hot set of Trunk + DSpark experts; on `4× R9700` (`128 GiB`), the new `draft-expert-placement: vram` option pins all DSpark experts (`~1.70 GiB`/rank) permanently in VRAM.
 
 ### 2. `4× R9700` (`TP=4`, `128 GiB` VRAM)
 File: [`configs/ernie55_4x_r9700_tp4_200k.yaml`](configs/ernie55_4x_r9700_tp4_200k.yaml)
@@ -70,6 +71,7 @@ models:
     checkpoint-interval: 8192
     kv-cache-dtype: i8
     placement: expert_tiered
+    draft-expert-placement: vram
     host-pool-mib: 32768
     copyless-residents: true
     weights-disk-tier: false

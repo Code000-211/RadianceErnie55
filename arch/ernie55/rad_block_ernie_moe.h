@@ -479,9 +479,8 @@ struct ErnieMoe {
                 op_router = decl_gemm_q(b, g.max_tok, 2 * S::kExperts, S::kEmbd,
                                         (int)S::kTrunkGroup, "i8a8h", w_router, w_router_s,
                                         { w.in.q8, w.in.s8 }, w.router_y);
-                op_router_cast = cast_op(b, g.max_tok, 2 * S::kExperts, "bf16", "f32",
-                                         w.router_y, w.logits);
-                if (!op_router || !op_router_cast) return RAD_E_INVAL;
+                if (!op_router) return RAD_E_INVAL;
+                op_router_cast = 0;
             } else {
                 w_router = decl_w(b, rn, RAD_BF16, { 2 * S::kExperts, S::kEmbd },
                                   RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
@@ -510,13 +509,27 @@ struct ErnieMoe {
                 RAD_ARCH_TRY(rad_weight_row_order(b, w_bias, ord, S::kExperts));
                 RAD_ARCH_TRY(rad_weight_row_order(b, w_scale, ord, S::kExperts));
             }
+            const char* r_dt = router_iq8r ? "bf16" : "f32";
+            const rad_buf r_in = router_iq8r ? w.router_y : w.logits;
             op_topk = rw(b, RAD_OP(b, "router_ernie_topk",
                                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
                                               RAD_INT("n_expert", S::kExperts),
                                               RAD_INT("top_k", S::kTopK), RAD_INT("norm", 1),
-                                              RAD_STR("dtype", "f32")),
+                                              RAD_STR("dtype", r_dt)),
                                    RAD_WEIGHTS(w_bias, w_scale)),
-                         { w.logits }, { w.moe.ids, w.moe.ew });
+                         { r_in }, { w.moe.ids, w.moe.ew });
+            if (!op_topk && router_iq8r) {
+                op_router_cast = cast_op(b, g.max_tok, 2 * S::kExperts, "bf16", "f32",
+                                         w.router_y, w.logits);
+                if (!op_router_cast) return RAD_E_INVAL;
+                op_topk = rw(b, RAD_OP(b, "router_ernie_topk",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                  RAD_INT("n_expert", S::kExperts),
+                                                  RAD_INT("top_k", S::kTopK), RAD_INT("norm", 1),
+                                                  RAD_STR("dtype", "f32")),
+                                       RAD_WEIGHTS(w_bias, w_scale)),
+                             { w.logits }, { w.moe.ids, w.moe.ew });
+            }
             if (!op_router || !op_topk) return RAD_E_INVAL;
         }
 
@@ -602,17 +615,18 @@ struct ErnieMoe {
         const int64_t srows = std::min<int64_t>(moe.c.rows, 1);
         if (!moe.scatter_inv && srows > 0 && rad_op_declared(b, "router_ernie_topk_scatter")) {
             const int n_prot = moe.prot_list ? 1 : 0;
+            const bool direct_bf16 = router_iq8r && !op_router_cast;
             const RadParam ps[] = { RAD_RANGE("M", 1, srows),
                                     RAD_INT("n_expert", S::kExperts),
                                     RAD_INT("n_local", cfg.n_expert),
                                     RAD_INT("top_k", S::kTopK),
                                     RAD_INT("norm", 1),
-                                    RAD_STR("dtype", "f32"),
+                                    RAD_STR("dtype", direct_bf16 ? "bf16" : "f32"),
                                     RAD_INT("expert_base", cfg.expert_base),
                                     RAD_STR("protect", moe.prot_list) };
             op_topk_scatter = rw(b, rad_decl_op(b, "router_ernie_topk_scatter", ps, 7 + n_prot,
                                                 RAD_WEIGHTS(w_bias, w_scale)),
-                                 { w.logits },
+                                 { direct_bf16 ? w.router_y : w.logits },
                                  { w.moe.ids, w.moe.ew, w.moe.sorted, w.moe.eoff, w.moe.ecnt });
             if (op_topk_scatter) topk_scatter_rows = srows;
         }
@@ -656,18 +670,20 @@ struct ErnieMoe {
     void step(RadCtx* c, const RadBatch* batch, bool ar_taken = false) const {
         using S = ErnieFfnShape;
         const int64_t T = batch->n_tok;
+        const rad_buf r_logits = (router_iq8r && !op_router_cast) ? w.router_y : w.logits;
         if (router_iq8r) {
             RAD_ISSUE_N(c, op_router, T, brow_slice(w.in.q8, 0, T, S::kEmbd),
                         brow_slice(w.in.s8, 0, T, S::kEmbd / w.in.g8), RAD_W(w_router),
                         RAD_W(w_router_s), brow_slice(w.router_y, 0, T, 2 * S::kExperts),
                         RAD_NONE, RAD_NONE);
-            RAD_ISSUE_N(c, op_router_cast, T, brows(w.router_y, T), brows(w.logits, T));
+            if (op_router_cast)
+                RAD_ISSUE_N(c, op_router_cast, T, brows(w.router_y, T), brows(w.logits, T));
         } else {
             RAD_ISSUE_N(c, op_router, T, brows(w.in.x, T), RAD_W(w_router), brows(w.logits, T));
         }
         const bool topk_fused = op_topk_scatter && T <= topk_scatter_rows;
         if (!topk_fused)
-            RAD_ISSUE_N(c, op_topk, T, brows(w.logits, T), RAD_W(w_bias), RAD_W(w_scale),
+            RAD_ISSUE_N(c, op_topk, T, brows(r_logits, T), RAD_W(w_bias), RAD_W(w_scale),
                         brows(w.moe.ids, T), brows(w.moe.ew, T));
         shared.step(c, T);
         fc1.step(c, w.in, w.lat.x, T);
@@ -676,7 +692,7 @@ struct ErnieMoe {
             const RadOperand ecnt = w.moe.ecnt_pitch > 0
                 ? brow_slice(w.moe.ecnt, layer, 1, w.moe.ecnt_pitch)
                 : brows(w.moe.ecnt, cfg.n_expert);
-            RAD_ISSUE_N(c, op_topk_scatter, T, brows(w.logits, T), RAD_W(w_bias), RAD_W(w_scale),
+            RAD_ISSUE_N(c, op_topk_scatter, T, brows(r_logits, T), RAD_W(w_bias), RAD_W(w_scale),
                         brows(w.moe.ids, T), brows(w.moe.ew, T),
                         brows(w.moe.sorted, T * S::kTopK), brows(w.moe.eoff, cfg.n_expert + 1),
                         ecnt);

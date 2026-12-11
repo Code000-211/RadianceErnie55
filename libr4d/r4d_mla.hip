@@ -3,6 +3,7 @@
  * materializes per-head K/V in the growing cache. */
 #include <hip/hip_runtime.h>
 #include "r4d_args.h"
+#include "r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_fp8_wmma.h"
@@ -25,29 +26,33 @@ struct ProjectMeta {
  * sum runs over j in the same order whatever R is (expand: each lane's share in ascending j, then
  * r4d_xor_sum<32>), so a row's bytes do not depend on the batch it is in. A tail group past the
  * last row reads that row again and stores nothing for it. */
-template <int R, int HD>
+template <int R, int HD, class CH = R4dUnchained>
 __global__ void project_absorb_rows(const uint16_t* x, const uint16_t* w, uint16_t* y,
                                     ProjectMeta m) {
+    if (CH::on) r4d_chain_wait();
     const int col = blockIdx.x * 128 + threadIdx.x, head = blockIdx.y, r0 = blockIdx.z * R;
-    if (col >= 512) return;
-    const uint16_t* xr[R];
+    if (col < 512) {
+        const uint16_t* xr[R];
 #pragma unroll
-    for (int r = 0; r < R; ++r) xr[r] = x + (long)min(r0 + r, m.rows - 1) * m.xr + head * m.xh;
-    float sum[R];
+        for (int r = 0; r < R; ++r) xr[r] = x + (long)min(r0 + r, m.rows - 1) * m.xr + head * m.xh;
+        float sum[R];
 #pragma unroll
-    for (int r = 0; r < R; ++r) sum[r] = 0;
-    for (int j = 0; j < HD; ++j) {
-        const float wv = bf16_to_f32(w[((long)head * m.w_stride + m.w_offset + j) * m.wp + col]);
+        for (int r = 0; r < R; ++r) sum[r] = 0;
+        for (int j = 0; j < HD; ++j) {
+            const float wv = bf16_to_f32(w[((long)head * m.w_stride + m.w_offset + j) * m.wp + col]);
 #pragma unroll
-        for (int r = 0; r < R; ++r) sum[r] = fmaf(bf16_to_f32(xr[r][j]), wv, sum[r]);
+            for (int r = 0; r < R; ++r) sum[r] = fmaf(bf16_to_f32(xr[r][j]), wv, sum[r]);
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            if (r0 + r < m.rows) y[(long)(r0 + r) * m.yr + head * m.yh + col] = f32_to_bf16(sum[r]);
     }
-#pragma unroll
-    for (int r = 0; r < R; ++r)
-        if (r0 + r < m.rows) y[(long)(r0 + r) * m.yr + head * m.yh + col] = f32_to_bf16(sum[r]);
+    if (CH::on) r4d_chain_done();
 }
-template <int R, int HD>
+template <int R, int HD, class CH = R4dUnchained>
 __global__ void project_expand_rows(const uint16_t* x, const uint16_t* w, uint16_t* y,
                                     ProjectMeta m) {
+    if (CH::on) r4d_chain_wait();
     const int lane = threadIdx.x & 31, col = blockIdx.x * 4 + (threadIdx.x >> 5), head = blockIdx.y,
               r0 = blockIdx.z * R;
     const uint16_t* xr[R];
@@ -70,6 +75,7 @@ __global__ void project_expand_rows(const uint16_t* x, const uint16_t* w, uint16
     }
     if (lane < R && r0 + lane < m.rows)
         y[(long)(r0 + lane) * m.yr + head * m.yh + col] = f32_to_bf16(mine);
+    if (CH::on) r4d_chain_done();
 }
 int project_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
@@ -110,14 +116,19 @@ int project_body(const RadArgs* a, RadStream stream) {
     auto* yp = (uint16_t*)y.data;
     /* The largest of 8, 4, 2 and 1 rows a group that the batch fills. */
     const int R = m.rows >= 8 ? 8 : m.rows >= 4 ? 4 : m.rows >= 2 ? 2 : 1;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(m.rows);
 #define MLA_PROJECT_HD(RR, HD)                                                                     \
     do {                                                                                           \
         const unsigned groups = (unsigned)((m.rows + RR - 1) / RR);                                \
         if (absorb)                                                                                \
-            return R4D_EMIT(stream, (project_absorb_rows<RR, HD>), dim3(4, h, groups), dim3(128),  \
-                            0, xp, wp, yp, m);                                                     \
-        return R4D_EMIT(stream, (project_expand_rows<RR, HD>), dim3(HD / 4, h, groups), dim3(128), \
-                        0, xp, wp, yp, m);                                                         \
+            return R4D_EMIT(stream,                                                                \
+                            (chain ? project_absorb_rows<RR, HD, r4dchain>                         \
+                                   : project_absorb_rows<RR, HD, R4dUnchained>),                   \
+                            dim3(4, h, groups), dim3(128), 0, xp, wp, yp, m);                      \
+        return R4D_EMIT(stream,                                                                    \
+                        (chain ? project_expand_rows<RR, HD, r4dchain>                             \
+                               : project_expand_rows<RR, HD, R4dUnchained>),                       \
+                        dim3(HD / 4, h, groups), dim3(128), 0, xp, wp, yp, m);                     \
     } while (0)
 #define MLA_PROJECT_ROWS(RR)                                                                       \
     do {                                                                                           \
