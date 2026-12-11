@@ -546,6 +546,7 @@ __global__ void r4d_ar_oneshot_2rank_wht12_kernel(
     hck += r4d_archk_u4(q2, 4u * (unsigned)(cbase + 2 * WAVE));
 
     __builtin_amdgcn_wave_barrier();
+    asm volatile("s_wait_dscnt 0" ::: "memory");
     if (lane < kCg / 2) {
       const unsigned int s2 =
           (unsigned int)s_sc[wid][2 * lane] | ((unsigned int)s_sc[wid][2 * lane + 1] << 16);
@@ -553,6 +554,7 @@ __global__ void r4d_ar_oneshot_2rank_wht12_kernel(
       hck += r4d_archk_mix(s2, kScSalt + (unsigned)((long)c * (kCg / 2) + lane));
     }
     __builtin_amdgcn_wave_barrier();
+    asm volatile("s_wait_dscnt 0" ::: "memory");
   }
 
   r4d_archk_put(hck, peer_flags, nbw, (unsigned)slot, (unsigned)b, s, drain == 4);
@@ -591,36 +593,39 @@ __global__ void r4d_ar_oneshot_2rank_wht12_kernel(
     const long cbase = (long)c * (kNu4 * WAVE) + lane;
     if (lane < kCg / 2) s_psc32[wid][lane] = m_sc32[(long)c * (kCg / 2) + lane];
     __builtin_amdgcn_wave_barrier();
+    asm volatile("s_wait_dscnt 0" ::: "memory");
     const uint4 q0 = m_pay[cbase + 0 * WAVE];
     const uint4 q1 = m_pay[cbase + 1 * WAVE];
     const uint4 q2 = m_pay[cbase + 2 * WAVE];
     const unsigned short* psc_w = reinterpret_cast<const unsigned short*>(s_psc32[wid]);
     auto red_t = [&](int t, unsigned int w0, unsigned int w1, unsigned int w2) {
       const int g = c * kCg + t * GPW + gw;
-      if (g >= n_groups) return;
-      const long off = (long)g * GROUP + (long)lig * EPL;
-      float my_v[EPL];
+      if (g < n_groups) {
+        const long off = (long)g * GROUP + (long)lig * EPL;
+        float my_v[EPL];
 #pragma unroll
-      for (int i = 0; i < EPL; ++i) my_v[i] = rd_to_f(in[off + i]);
-      wht(my_v, lig);
-      unsigned short dummy_sc;
-      (void)wht12_quant_u3<true>(my_v, &dummy_sc);
-      const float psc = __uint_as_float((unsigned int)psc_w[t * GPW + gw] << 16);
-      float peer_v[EPL];
-      wht12_dequant_u3(w0, w1, w2, psc, peer_v);
-      float sum[EPL];
+        for (int i = 0; i < EPL; ++i) my_v[i] = rd_to_f(in[off + i]);
+        wht(my_v, lig);
+        unsigned short dummy_sc;
+        (void)wht12_quant_u3<true>(my_v, &dummy_sc);
+        const float psc = __uint_as_float((unsigned int)psc_w[t * GPW + gw] << 16);
+        float peer_v[EPL];
+        wht12_dequant_u3(w0, w1, w2, psc, peer_v);
+        float sum[EPL];
 #pragma unroll
-      for (int i = 0; i < EPL; ++i)
-        sum[i] = (rank == 0) ? (my_v[i] + peer_v[i]) : (peer_v[i] + my_v[i]);
-      wht(sum, lig);
+        for (int i = 0; i < EPL; ++i)
+          sum[i] = (rank == 0) ? (my_v[i] + peer_v[i]) : (peer_v[i] + my_v[i]);
+        wht(sum, lig);
 #pragma unroll
-      for (int i = 0; i < EPL; ++i) rd_from_f(sum[i], out[off + i]);
+        for (int i = 0; i < EPL; ++i) rd_from_f(sum[i], out[off + i]);
+      }
     };
     red_t(0, q0.x, q0.y, q0.z);
     red_t(1, q0.w, q1.x, q1.y);
     red_t(2, q1.z, q1.w, q2.x);
     red_t(3, q2.y, q2.z, q2.w);
     __builtin_amdgcn_wave_barrier();
+    asm volatile("s_wait_dscnt 0" ::: "memory");
   }
   if (CH::on) r4d_chain_done();
 }

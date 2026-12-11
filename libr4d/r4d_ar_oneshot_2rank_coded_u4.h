@@ -287,17 +287,18 @@ __global__ void r4d_ar_oneshot_2rank_coded_u4_kernel(
     const uint4 q2 = m_pay[cbase + 2 * kWave];
     auto dec_sum = [&](int t, unsigned bw, unsigned int w0, unsigned int w1, unsigned int w2) {
       const int g = c * kCg + t * kGpw + gw;
-      if (g >= n_groups) return;
-      const unsigned base = (bw >> (gw * 8)) & 0xFFu;
-      int4 peer_v;
-      if (base == 0xFFu) {
-        const size_t sp_idx = ((size_t)c * 4 + t) * kWave + lane;
-        peer_v = make_int4((int)w0, (int)w1, (int)w2, (int)m_sp[sp_idx]);
-      } else {
-        peer_v = r4d_arc_dec_fast(w0, w1, w2, base);
+      if (g < n_groups) {
+        const unsigned base = (bw >> (gw * 8)) & 0xFFu;
+        int4 peer_v;
+        if (base == 0xFFu) {
+          const size_t sp_idx = ((size_t)c * 4 + t) * kWave + lane;
+          peer_v = make_int4((int)w0, (int)w1, (int)w2, (int)m_sp[sp_idx]);
+        } else {
+          peer_v = r4d_arc_dec_fast(w0, w1, w2, base);
+        }
+        const size_t idx = (size_t)g * kLpg + lig;
+        out4[idx] = bf16_add_ordered(in4[idx], peer_v, rank);
       }
-      const size_t idx = (size_t)g * kLpg + lig;
-      out4[idx] = bf16_add_ordered(in4[idx], peer_v, rank);
     };
     dec_sum(0, bu.x, q0.x, q0.y, q0.z);
     dec_sum(1, bu.y, q0.w, q1.x, q1.y);
