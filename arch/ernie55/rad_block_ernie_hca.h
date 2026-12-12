@@ -331,7 +331,11 @@ struct ErnieHca {
         head_sharded = sp.heads;
         head_alias = head_alias_ok(g, c.block);
         local_heads_1 = head_alias ? kHeads / sp.aw : kHeads;
-        const bool i8_kv = g.kv_dtype && !std::strcmp(g.kv_dtype, "i8");
+        const bool dsa_only_i8 = [] {
+            const char* e = std::getenv("RADIANCE_ERNIE_DSA_ONLY_I8");
+            return e && *e && std::atoi(e) != 0;
+        }();
+        const bool i8_kv = !dsa_only_i8 && g.kv_dtype && !std::strcmp(g.kv_dtype, "i8");
         const char* kvd = i8_kv ? "i8" : "bf16";
         const uint32_t kv_dt = i8_kv ? RAD_I8 : RAD_BF16;
         if (attn_zero) {

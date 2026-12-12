@@ -349,7 +349,11 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
      * One RAD_KV_WINDOW group for the three stages, the trunk HCA window's layout (a 512-wide
      * latent as K | V halves of 256, block 16). */
     {
-        const bool i8_kv = g.kv_dtype && !std::strcmp(g.kv_dtype, "i8");
+        const bool dsa_only_i8 = [] {
+            const char* e = std::getenv("RADIANCE_ERNIE_DSA_ONLY_I8");
+            return e && *e && std::atoi(e) != 0;
+        }();
+        const bool i8_kv = !dsa_only_i8 && g.kv_dtype && !std::strcmp(g.kv_dtype, "i8");
         RadKVGroupDecl d{};
         d.kind = RAD_KV_WINDOW;
         d.dtype = i8_kv ? RAD_I8 : RAD_BF16;
