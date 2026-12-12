@@ -1365,6 +1365,35 @@ TEST(ernie55_i8_kv_uses_int8_for_dsa_latent_and_hca_raw) {
         CHECK_EQ(stderr_of_rc([&] { return ernie55::declare(&b, mk.meta(), &ctx); }),
                  RAD_E_UNSUPPORTED);
     }
+    {
+        struct EnvGuard {
+            const char* prev = nullptr;
+            EnvGuard() {
+                prev = std::getenv("RADIANCE_ERNIE_DSA_ONLY_I8");
+                setenv("RADIANCE_ERNIE_DSA_ONLY_I8", "1", 1);
+            }
+            ~EnvGuard() {
+                if (prev) setenv("RADIANCE_ERNIE_DSA_ONLY_I8", prev, 1);
+                else unsetenv("RADIANCE_ERNIE_DSA_ONLY_I8");
+            }
+        } guard;
+        MetaKV dmk = ernie55_dspark_meta();
+        RadBuilder b;
+        ernie55_encs(b);
+        b.encs.push_back({ "dspark.", rad_enc_iq8r() });
+        RadBuildCtx ctx = ernie55_ctx(0, 4);
+        ctx.kv_dtype = RAD_I8;
+        ctx.max_spec = 7;
+        ctx.expert_split = "128,128,128,128";
+        REQUIRE_EQ(ernie55::declare(&b, dmk.meta(), &ctx), RAD_OK);
+        bool saw_dsa = false, saw_hca = false, saw_ds = false;
+        for (const RecKV& g : b.kv_groups) {
+            if (g.name == "kv_dsa_latent") { CHECK_EQ(g.d.dtype, (uint32_t)RAD_I8);   saw_dsa = true; }
+            if (g.name == "kv_hca_raw")    { CHECK_EQ(g.d.dtype, (uint32_t)RAD_BF16); saw_hca = true; }
+            if (g.name == "kv_dspark")     { CHECK_EQ(g.d.dtype, (uint32_t)RAD_BF16); saw_ds  = true; }
+        }
+        CHECK(saw_dsa && saw_hca && saw_ds);
+    }
 }
 
 TEST(ernie55_xp_next_links_routed_layers_and_respects_ep_order) {
