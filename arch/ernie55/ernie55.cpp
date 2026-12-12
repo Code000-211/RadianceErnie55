@@ -1293,11 +1293,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (ErnieHca::split_of(g).out) {
         m.attn_ar = GlmTp::reduce(b, g, m.y, g.wire_exact);
         if (!m.attn_ar) return RAD_E_INVAL;
-        if ((g.world == 3 || g.world == 4) && rad_op_declared(b, "ar_mhc_post") != 0) {
-            const int64_t ar_cap = g.world == 4 ? 64 : 32;
+        const bool ar2_post_on = []() {
+            const char* s = std::getenv("RADIANCE_ERNIE_AR2_MHC_POST");
+            return !(s && *s && std::atoi(s) == 0);
+        }();
+        if (((g.world == 2 && ar2_post_on) || g.world == 3 || g.world == 4) &&
+            rad_op_declared(b, "ar_mhc_post") != 0) {
+            const int64_t ar_cap = (g.world == 4 || g.world == 2) ? 64 : 32;
             const int64_t fuse_max = g.max_tok < ar_cap ? g.max_tok : ar_cap;
-            /* ar_mhc_post runs for M <= 64 (TP4) / M <= 32 (TP3) decode & concurrency steps,
-             * where the exact chained 4-rank path is faster and bit-exact unless min_bytes == 0. */
+            /* ar_mhc_post runs for M <= 64 (TP2/TP4) / M <= 32 (TP3) decode & concurrency steps,
+             * where the exact chained path is faster and bit-exact unless min_bytes == 0. */
             const int ar_wire = (g.world == 4 && !g.wire_exact && g.wire_min_bytes == 0) ? 6 : 0;
             auto decl_ar_post = [&](rad_buf h, rad_buf out) {
                 rad_op op = RAD_OP_OPT(b, "ar_mhc_post",
@@ -1786,7 +1791,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const bool pipe = m.pipe_on && m.g.attn_world < m.g.world &&
                           batch->phase == RAD_PHASE_PREFILL && !batch->ckpt_cut &&
                           pipe_cut_ok(n0, n1);
-        const int64_t ar_post_max = m.g.world == 4 ? 64 : 32;
+        const int64_t ar_post_max = (m.g.world == 4 || m.g.world == 2) ? 64 : 32;
         for (int i = 0; i < kLayers; ++i) {
             auto& l = m.layers[i];
             if (m.zero_y) {

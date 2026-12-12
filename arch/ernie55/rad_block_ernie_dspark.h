@@ -541,8 +541,13 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
     if (ErnieHca::split_of(g).out) {
         op_attn_ar = GlmTp::reduce(b, g, t.y, g.wire_exact);
         if (!op_attn_ar) return RAD_E_INVAL;
-        if ((g.world == 3 || g.world == 4) && rad_op_declared(b, "ar_mhc_post") != 0) {
-            const int64_t ar_cap = g.world == 4 ? 64 : 32;
+        const bool ar2_post_on = []() {
+            const char* s = std::getenv("RADIANCE_ERNIE_AR2_MHC_POST");
+            return !(s && *s && std::atoi(s) == 0);
+        }();
+        if (((g.world == 2 && ar2_post_on) || g.world == 3 || g.world == 4) &&
+            rad_op_declared(b, "ar_mhc_post") != 0) {
+            const int64_t ar_cap = (g.world == 4 || g.world == 2) ? 64 : 32;
             const int64_t fuse_max = g.max_tok < ar_cap ? g.max_tok : ar_cap;
             const int ar_wire = (g.world == 4 && !g.wire_exact && g.wire_min_bytes == 0) ? 6 : 0;
             auto decl_ar_post = [&](rad_buf h, rad_buf out) {
@@ -821,7 +826,7 @@ inline void ErnieDspark::run_stages(RadCtx* c, const RadBatch* batch, int64_t T)
             }
             s.hca.step(c, batch);
         }
-        const int64_t ar_post_max = g.world == 4 ? 64 : 32;
+        const int64_t ar_post_max = (g.world == 4 || g.world == 2) ? 64 : 32;
         if (op_attn_ar_post && T <= ar_post_max) {
             RAD_ISSUE_N(c, op_attn_ar_post, T, brows(t.y, T), brows(t.h0, T), brows(t.post, T),
                         brows(t.comb, T), brows(t.h1, T));
