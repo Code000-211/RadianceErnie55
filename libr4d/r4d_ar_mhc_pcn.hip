@@ -379,7 +379,7 @@ __global__ __launch_bounds__(THR) void r4dchain_ar_mhc_pcn_wide(R4D_ARMHC_ARGS_D
 template <bool WF32, int HCM, int WS>
 __device__ __forceinline__ void ar_mhc_pcn_tail_body(
     R4D_ARMHC_ARGS_DECL, unsigned int* __restrict__ tail, int nbt) {
-    constexpr uint32_t THR = 1024;
+    constexpr uint32_t THR = HCM <= 4 ? 1024 : 512;
     constexpr int NPEERS = WS - 1;
     __shared__ float lds_sum[THR / kPcnWave];
     __shared__ unsigned int s_seq, s_slot;
@@ -1049,13 +1049,13 @@ __device__ __forceinline__ void ar_mhc_post_tail_exact_body(
 }
 
 template <int HCM, int WS>
-__global__ __launch_bounds__(1024) void ar_mhc_post_4rank_tail_kernel(
+__global__ __launch_bounds__(HCM <= 4 ? 1024 : 512) void ar_mhc_post_4rank_tail_kernel(
     R4D_AMP_POST_DECL, unsigned int* __restrict__ tail, int nbt) {
     ar_mhc_post_tail_exact_body<HCM, WS>(R4D_AMP_POST_PASS, tail, nbt);
 }
 
 template <int HCM, int WS>
-__global__ __launch_bounds__(1024) void r4dchain_ar_mhc_post_4rank_tail(
+__global__ __launch_bounds__(HCM <= 4 ? 1024 : 512) void r4dchain_ar_mhc_post_4rank_tail(
     R4D_AMP_POST_DECL, unsigned int* __restrict__ tail, int nbt) {
     r4d_chain_wait();
     ar_mhc_post_tail_exact_body<HCM, WS>(R4D_AMP_POST_PASS, tail, nbt);
@@ -1177,9 +1177,9 @@ static int ar_mhc_post_wide_impl(const long* ps, const long* pf, long my_scratch
         } catch (...) {
             return -8;
         }
-#define R4D_POSTT_L(FN)                                                                            \
+#define R4D_POSTT_L(FN, T)                                                                         \
         hipLaunchKernelGGL(FN,                                                                     \
-                           dim3((uint32_t)(tail_nbt + ep)), dim3(1024u), 0, (hipStream_t)stream,   \
+                           dim3((uint32_t)(tail_nbt + ep)), dim3(T), 0, (hipStream_t)stream,   \
                            (uint16_t*)x, (const uint16_t*)h, hp, (const float*)post, ptp,          \
                            (const float*)comb, cbp, (uint16_t*)out, op, peers,                     \
                            (const int4*)my_scratch, (unsigned int*)my_flags,                       \
@@ -1187,8 +1187,9 @@ static int ar_mhc_post_wide_impl(const long* ps, const long* pf, long my_scratch
                            drain, acq, pub, (long long*)gate, (unsigned int*)gate_ctr,             \
                            (unsigned int*)tail_ctr, tail_nbt)
 #define R4D_POSTT_K(HM)                                                                            \
-        do { if (chain_ok) R4D_POSTT_L((r4dchain_ar_mhc_post_4rank_tail<HM, WS>));                 \
-             else          R4D_POSTT_L((ar_mhc_post_4rank_tail_kernel<HM, WS>)); } while (0)
+        do { constexpr uint32_t kT = (HM <= 4) ? 1024u : 512u;                                     \
+             if (chain_ok) R4D_POSTT_L((r4dchain_ar_mhc_post_4rank_tail<HM, WS>), kT);             \
+             else          R4D_POSTT_L((ar_mhc_post_4rank_tail_kernel<HM, WS>), kT); } while (0)
         if (hc <= 4) R4D_POSTT_K(4);
         else         R4D_POSTT_K(8);
 #undef R4D_POSTT_K
