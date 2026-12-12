@@ -8227,7 +8227,14 @@ TEST(vram_budget_kv_zero_dense_offload_gets_1mib_kv_pool) {
         CHECK(has(err, "38.00 GiB"));
 
         Pools p;
-        CHECK_OK(configure_pools(p, c, /*vram_capacity=*/0));
+        int prc = configure_pools(p, c, /*vram_capacity=*/0);
+        if (prc == RAD_E_NOMEM) {
+            /* Low-RAM CI runners (e.g. 16 GiB GitHub VMs) cannot host-malloc a 30.74 GiB fake
+             * weight slab; keep the resolved 1 MiB KV budget intact so KV carving is still tested. */
+            c.vram_weights_mib = 64;
+            prc = configure_pools(p, c, /*vram_capacity=*/0);
+        }
+        CHECK_OK(prc);
         KVManager kv;
         CHECK_OK(kv.plan_groups({ KVGroupInfo{} }, c));
         CHECK_OK(kv.carve(p.kv()));

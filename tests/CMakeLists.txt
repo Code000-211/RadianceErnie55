@@ -326,7 +326,9 @@ rad_add_test_suite(rad_suite_core
   EXTRA_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/abi_c_test.c
   EXTRA_INCS ${CMAKE_SOURCE_DIR}/plugin/spechub)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/abi_c_test.c PROPERTIES
-  COMPILE_OPTIONS "-std=c11;-pedantic-errors;-Wall;-Wextra")
+  COMPILE_OPTIONS "-std=c11;-pedantic-errors;-Wall;-Wextra;-ffp-contract=off")
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/abi_layout_test.cpp PROPERTIES
+  COMPILE_OPTIONS "-ffp-contract=off")
 rad_add_test_suite(rad_suite_text   TESTS ${RAD_SUITE_TEXT_TESTS})
 rad_add_test_suite(rad_suite_format TESTS ${RAD_SUITE_FORMAT_TESTS} EXTRA_INCS ${CMAKE_SOURCE_DIR}/libquant)
 rad_add_test_suite(rad_suite_misc   TESTS ${RAD_SUITE_MISC_TESTS})
