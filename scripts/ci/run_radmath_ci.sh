@@ -79,9 +79,9 @@ append_extra_summary() {
   fi
 }
 
-# Auto-discover radiance-rdna4-isa-suite for Stages 1 & 2
+# Auto-discover radiance-rdna4-isa-suite (pure radisa)
 resolve_suite_dir() {
-  if [[ -n "${SUITE_DIR}" && -d "${SUITE_DIR}" ]]; then
+  if [[ -n "${SUITE_DIR}" && -d "${SUITE_DIR}/radisa" ]]; then
     SUITE_DIR="$(cd "${SUITE_DIR}" && pwd)"
     return 0
   fi
@@ -89,12 +89,12 @@ resolve_suite_dir() {
     "${RADIANCE_DIR}/../radiance-rdna4-isa-suite" \
     "${RADIANCE_DIR}/radiance-rdna4-isa-suite" \
     "/root/.gemini/antigravity-cli/scratch/radiance-rdna4-isa-suite"; do
-    if [[ -d "${cand}/radmath" && -d "${cand}/radisa" ]]; then
+    if [[ -d "${cand}/radisa" ]]; then
       SUITE_DIR="$(cd "${cand}" && pwd)"
       return 0
     fi
   done
-  echo "ERROR: radiance-rdna4-isa-suite not found. Pass --suite-dir or set RADMATH_SUITE_DIR." >&2
+  echo "ERROR: radiance-rdna4-isa-suite (radisa) not found. Pass --suite-dir or set RADMATH_SUITE_DIR." >&2
   exit 2
 }
 
@@ -406,7 +406,7 @@ data_rows = max(0, (table_end - table_start - 2)) if (table_start is not None an
 out_lines = []
 if table_start is not None and data_rows > 25:
     out_lines.extend(lines[:table_start])
-    out_lines.append(f"<details><summary>Per-kernel GFX1201 ISA & LightGBM SoL table ({data_rows} kernels)</summary>")
+    out_lines.append(f"<details><summary>Per-kernel GFX1201 radisa table ({data_rows} kernels)</summary>")
     out_lines.append("")
     out_lines.extend(lines[table_start:table_end])
     out_lines.append("")
@@ -553,11 +553,12 @@ PY
 }
 
 case "${STAGE}" in
-  1) run_stage_1 ;;
+  1)
+    echo "[stage1] Retired in public CI (pure radisa + CPU CTests mode)."
+    ;;
   2) run_stage_2 ;;
   3) run_stage_3 ;;
   all)
-    run_stage_1
     run_stage_2
     run_stage_3
     ;;

@@ -59,100 +59,8 @@ def _config_entry_to_prior_spec(model_name: str, cfg: Dict[str, Any]) -> Dict[st
 
 
 def cmd_audit_configs(args: argparse.Namespace) -> int:
-    import yaml
-
-    suite_dir = Path(args.suite_dir).resolve()
-    radiance_dir = Path(args.radiance_dir).resolve()
-    _ensure_suite_on_path(suite_dir)
-
-    from radmath import ml_memory
-
-    configs_dir = radiance_dir / "configs"
-    yaml_files = sorted(list(configs_dir.glob("*.yaml")) + list(configs_dir.glob("*.yml"))) if configs_dir.is_dir() else []
-
-    results: List[Dict[str, Any]] = []
-    errors = 0
-
-    for yf in yaml_files:
-        try:
-            doc = yaml.safe_load(yf.read_text(encoding="utf-8"))
-        except Exception as exc:
-            errors += 1
-            results.append({
-                "file": yf.name,
-                "model": "<yaml-parse-error>",
-                "status": "ERROR",
-                "findings": [{"severity": "error", "rule": "YAML_SYNTAX", "message": str(exc)}],
-            })
-            continue
-
-        if not isinstance(doc, dict):
-            errors += 1
-            results.append({
-                "file": yf.name,
-                "model": "<invalid-root>",
-                "status": "ERROR",
-                "findings": [{"severity": "error", "rule": "YAML_SCHEMA", "message": "Root YAML object must be a mapping"}],
-            })
-            continue
-
-        models = doc.get("models", {})
-        if not isinstance(models, dict) or not models:
-            results.append({
-                "file": yf.name,
-                "model": "(no models block)",
-                "status": "CLEAN",
-                "findings": [],
-            })
-            continue
-
-        for mname, mcfg in models.items():
-            if not isinstance(mcfg, dict):
-                continue
-            spec = _config_entry_to_prior_spec(str(mname), mcfg)
-            audit = ml_memory.audit_r9700_silicon_priors(spec)
-            sev_errors = [f for f in audit["findings"] if f.get("severity") == "error"]
-            if sev_errors:
-                errors += len(sev_errors)
-            results.append({
-                "file": yf.name,
-                "model": str(mname),
-                "tp": mcfg.get("tp", "?"),
-                "kv_dtype": mcfg.get("kv-cache-dtype", "bf16"),
-                "spec_tokens": mcfg.get("num-speculative-tokens", 0),
-                "status": audit["status"],
-                "latency_multiplier": audit["latency_multiplier"],
-                "findings": audit["findings"],
-            })
-
-    # Summary output
-    prior_ids = sorted(ml_memory.R9700_NEGATIVE_SILICON_PRIORS.keys())
-    print(f"[radmath-priors] Loaded {len(prior_ids)} R9700 negative silicon priors: {', '.join(prior_ids)}")
-    print(f"[radmath-priors] Audited {len(yaml_files)} config file(s), {len(results)} model entry(s), errors={errors}")
-    for r in results:
-        tag = "PASS" if r["status"] == "CLEAN" else r["status"]
-        print(f"  - {r['file']} :: {r['model']} (tp={r.get('tp','?')}, kv={r.get('kv_dtype','?')}, spec={r.get('spec_tokens',0)}) -> {tag}")
-        for f in r["findings"]:
-            print(f"      [{f.get('severity','info').upper()}] {f.get('rule')}: {f.get('message')}")
-
-    if args.summary_md:
-        md_lines = [
-            "### R9700 Negative Silicon Priors & `configs/*.yaml` Audit",
-            "",
-            f"- **Active R9700 Negative Priors ({len(prior_ids)}):** `{'`, `'.join(prior_ids)}`",
-            "",
-            "| Config File | Model | TP | KV Dtype | Spec Tokens | Prior Audit |",
-            "| :--- | :--- | :---: | :---: | :---: | :---: |",
-        ]
-        for r in results:
-            badge = "PASS (CLEAN)" if r["status"] == "CLEAN" else f"FAIL ({r['status']})"
-            md_lines.append(
-                f"| `{r['file']}` | `{r['model']}` | {r.get('tp', '-')} | `{r.get('kv_dtype', '-')}` | {r.get('spec_tokens', '-')} | {badge} |"
-            )
-        md_lines.append("")
-        _append_markdown(Path(args.summary_md), "\n".join(md_lines) + "\n")
-
-    return 1 if errors else 0
+    print("[radisa-ci] audit-configs retired in public pure-radisa CI mode.")
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -331,9 +239,16 @@ def _run_radisa_check(
     return proc.returncode, report, proc.stderr
 
 
-def _compute_wgs_per_cu(vgprs: int, lds_bytes: int, wg_threads: int, spills_mod: Any) -> Tuple[int, int]:
+def _rdna4_waves_per_simd(vgprs: int) -> int:
+    """Exact RDNA4 Wave32 dynamic-VGPR occupancy (`1536` VGPRs / SIMD32, 8-VGPR blocks, max 16 waves)."""
+    clamped = max(1, min(256, int(vgprs)))
+    alloc = ((clamped + 7) // 8) * 8
+    return max(1, min(16, 1536 // alloc))
+
+
+def _compute_wgs_per_cu(vgprs: int, lds_bytes: int, wg_threads: int) -> Tuple[int, int]:
     """Return `(waves_per_simd, wgs_per_cu)` on RDNA4 (gfx1201: 4 SIMDs/CU, 64 KiB LDS/CU)."""
-    waves_per_simd, _ = spills_mod.rdna4_waves_per_simd(max(1, min(256, vgprs)), wave=32)
+    waves_per_simd = _rdna4_waves_per_simd(vgprs)
     waves_per_wg = max(1, (max(32, wg_threads) + 31) // 32)
     wgs_by_reg = max(1, (waves_per_simd * 4) // waves_per_wg)
     if lds_bytes > 0:
@@ -354,18 +269,6 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     _ensure_suite_on_path(suite_dir)
-
-    from radmath import ml_memory, spills
-
-    # Train LightGBM GreyBoxSiliconModel once from radmath_meta_db.jsonl
-    db_path = suite_dir / "data" / "radmath_meta_db.jsonl"
-    db = ml_memory.ExperienceDB(db_path)
-    model = ml_memory.GreyBoxSiliconModel()
-    fit_info = model.fit_from_db(db)
-    print(
-        f"[radisa-gate] LightGBM GreyBoxSiliconModel: status={fit_info.get('status')} "
-        f"train_count={fit_info.get('train_count')} cv_mae_eta={fit_info.get('cv_mae_eta')}"
-    )
 
     hip_files = [Path(p).resolve() for p in args.hip_files]
     if not hip_files:
@@ -484,14 +387,13 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
                 s_spills = int(meta.get(".sgpr_spill_count", 0))
                 wg_thr = int(meta.get(".max_flat_workgroup_size", 256) or 256)
 
-                waves_simd, wgs_cu = _compute_wgs_per_cu(vgprs, lds_b, wg_thr, spills)
+                waves_simd, wgs_cu = _compute_wgs_per_cu(vgprs, lds_b, wg_thr)
 
                 st = asm_stats.get(kname, {})
                 total_inst = max(1, int(k.get("instructions", st.get("total_inst", 1)) or 1))
                 vopd_cnt = int(st.get("vopd_count", 0))
                 wmma_cnt = int(st.get("wmma_count", 0))
                 vopd_ratio = vopd_cnt / float(total_inst)
-                wmma_share = wmma_cnt / float(total_inst)
 
                 k_findings = k.get("findings", []) or []
                 err_rules = sorted({f.get("rule", "ERR") for f in k_findings if f.get("severity") in ("error", "incomplete")})
@@ -501,22 +403,6 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
                 chain_violation = bool(is_chain and st.get("s_dcache_inv", 0) == 0 and st.get("chain_bad_sload", 0) > 0)
                 if chain_violation:
                     err_rules.append("CHAIN_SCALAR_LOAD_WITHOUT_DCACHE_INV")
-
-                cand_rec = {
-                    "kernel": kname,
-                    "sol_us": 10.0,
-                    "grid_blocks": max(64, wgs_cu * 64),
-                    "wg_threads": wg_thr,
-                    "vgprs": max(1, vgprs),
-                    "lds_bytes": lds_b,
-                    "scratch_bytes": priv_b,
-                    "vopd_ratio": vopd_ratio,
-                    "wmma_share": wmma_share,
-                    "is_chained": is_chain,
-                    "vram_bytes": 1024 * 1024,
-                    "mac_ops": 1024 * 1024 * (16 if wmma_cnt > 0 else 1),
-                }
-                pred = model.predict_one(cand_rec)
 
                 for er in err_rules:
                     failures.append({
@@ -565,10 +451,6 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
                     "wmma_count": wmma_cnt,
                     "err_rules": err_rules,
                     "warn_rules": warn_rules,
-                    "pred_eta": pred["predicted_eta"],
-                    "eta_q15": pred["eta_interval_q15_q85"][0],
-                    "eta_q85": pred["eta_interval_q15_q85"][1],
-                    "model_mode": pred["mode"],
                 })
         return rows, failures, cc_entries, u_results
 
@@ -635,11 +517,10 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
 
     # Write JSON report
     report_json = {
-        "schema": "radisa-pr-gate/1",
+        "schema": "radisa-pr-gate/2",
         "status": "FAIL" if gate_failures else "PASS",
         "units_checked": len(hip_files),
         "kernels_checked": len(all_rows),
-        "lightgbm_model": fit_info,
         "failures": gate_failures,
         "pre_existing_failures": pre_existing_failures,
         "kernels": all_rows,
@@ -648,15 +529,14 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
 
     # Build Markdown summary table
     md_lines = [
-        "### GFX1201 (`radisa`) Static ISA Gate & LightGBM SoL Report",
+        "### GFX1201 (`radisa`) Static ISA Gate",
         "",
         f"- **Units compiled on CPU (`--offload-arch=gfx1201`):** {len(hip_files)}",
         f"- **Kernels audited:** {len(all_rows)}",
-        f"- **LightGBM `GreyBoxSiliconModel`:** `{fit_info.get('status')}` ({fit_info.get('train_count', 0)} traces, CV MAE η = `{fit_info.get('cv_mae_eta')}`)",
         f"- **Gate Verdict:** **{'FAIL' if gate_failures else 'PASS'}** ({len(gate_failures)} failure(s))",
         "",
-        "| Unit | Kernel | VGPR | SGPR | LDS (B) | WGs/CU | Spills (B/V/S) | VOPD (`v_dual_*`) | `radisa` Hazards | LightGBM SoL η `[q15..q85]` |",
-        "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Unit | Kernel | VGPR | SGPR | LDS (B) | Waves/SIMD | WGs/CU | Spills (B/V/S) | VOPD (`v_dual_*`) | WMMA | `radisa` Hazards |",
+        "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for r in all_rows:
         spills_str = f"{r['private_bytes']}B / {r['vgpr_spills']} / {r['sgpr_spills']}"
@@ -667,10 +547,9 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
             haz_str = "WARN: " + ", ".join(r["warn_rules"])
         else:
             haz_str = "PASS (0)"
-        eta_str = f"{r['pred_eta']:.3f} `[{r['eta_q15']:.3f}..{r['eta_q85']:.3f}]`"
         md_lines.append(
             f"| `{r['unit']}` | `{r['kernel_short']}` | {r['vgprs']} | {r['sgprs']} | {r['lds_bytes']} | "
-            f"{r['wgs_per_cu']} | {spills_str} | {vopd_str} | {haz_str} | {eta_str} |"
+            f"{r['waves_per_simd']} | {r['wgs_per_cu']} | {spills_str} | {vopd_str} | {r['wmma_count']} | {haz_str} |"
         )
     md_lines.append("")
     if pre_existing_failures:

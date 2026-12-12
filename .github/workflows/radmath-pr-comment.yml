@@ -1,8 +1,8 @@
-name: radmath CI Sticky PR Comment
+name: radisa CI Sticky PR Comment
 
 on:
   workflow_run:
-    workflows: ["radmath + radisa CPU CI"]
+    workflows: ["radisa + CPU CTests CI"]
     types: [completed]
 
 permissions:
@@ -25,13 +25,12 @@ jobs:
             const run = context.payload.workflow_run;
             const owner = context.repo.owner;
             const repo = context.repo.repo;
-            const tmpRoot = '/tmp/radmath-pr-comment';
+            const tmpRoot = '/tmp/radisa-pr-comment';
             fs.mkdirSync(tmpRoot, { recursive: true });
 
             const wanted = [
-              'radmath-stage1-summary',
-              'radmath-stage2-summary',
-              'radmath-stage3-summary',
+              'radisa-stage2-summary',
+              'radisa-stage3-summary',
             ];
 
             const { data: artList } = await github.rest.actions.listWorkflowRunArtifacts({
@@ -83,20 +82,15 @@ jobs:
               return fs.existsSync(fp) ? fs.readFileSync(fp, 'utf8').trim() : fallback;
             };
 
-            const s1 = readSummary(
-              'radmath-stage1-summary',
-              'stage1_summary.md',
-              '### ⚠️ Stage 1: `radmath.libr4d_audit` — Summary artifact not available'
-            );
             const s2 = readSummary(
-              'radmath-stage2-summary',
+              'radisa-stage2-summary',
               'stage2_summary.md',
-              '### ⚠️ Stage 2: GFX1201 (`radisa`) ISA Gate — Summary artifact not available'
+              '### ⚠️ GFX1201 (`radisa`) ISA Gate — Summary artifact not available'
             );
             const s3 = readSummary(
-              'radmath-stage3-summary',
+              'radisa-stage3-summary',
               'stage3_summary.md',
-              '### ⚠️ Stage 3: CPU Schema, Arch & Core CTests — Summary artifact not available'
+              '### ⚠️ CPU Schema, Arch & Core CTests — Summary artifact not available'
             );
 
             const badge = run.conclusion === 'success' ? '✅ PASS' : `❌ ${(run.conclusion || 'FAILURE').toUpperCase()}`;
@@ -104,11 +98,9 @@ jobs:
             const marker = '<!-- radmath-ci-report -->';
             const body = [
               marker,
-              `## ${badge} — \`radmath\` + \`radisa\` CPU CI (\`${shortSha}\`)`,
+              `## ${badge} — \`radisa\` + CPU CTests CI (\`${shortSha}\`)`,
               '',
               `Workflow run: [#${run.run_number}](${run.html_url})`,
-              '',
-              s1,
               '',
               s2,
               '',
