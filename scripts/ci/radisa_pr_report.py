@@ -34,8 +34,9 @@ def _config_entry_to_prior_spec(model_name: str, cfg: Dict[str, Any]) -> Dict[st
     kv_dtype = str(cfg.get("kv-cache-dtype", cfg.get("kv_cache_dtype", "bf16"))).lower()
     num_spec = int(cfg.get("num-speculative-tokens", cfg.get("num_speculative_tokens", 0)) or 0)
     draft_hybrid = str(cfg.get("draft-hybrid", cfg.get("draft_hybrid", "off"))).lower()
-    has_dspark = (num_spec > 0) or (draft_hybrid in ("on", "true", "1", "yes"))
-    # Unrotated HCA i8 KV degrades DSpark acceptance unless explicit rotation is enabled
+    is_ernie_hca = ("ernie" in model_name.lower()) or ("ernie" in str(cfg.get("model", "")).lower())
+    has_dspark = is_ernie_hca and ((num_spec > 0) or (draft_hybrid in ("on", "true", "1", "yes")))
+    # Unrotated HCA i8 KV degrades ERNIE DSpark acceptance unless explicit rotation is enabled
     hca_rotated = bool(cfg.get("hca-kv-rotated", cfg.get("hca_kv_rotated", False)))
     host_pages = str(cfg.get("host-pool-pages", cfg.get("host_pool_pages", ""))).lower()
 
@@ -43,8 +44,8 @@ def _config_entry_to_prior_spec(model_name: str, cfg: Dict[str, Any]) -> Dict[st
         "kernel": model_name,
         "kv_cache_dtype": kv_dtype,
         "has_dspark_drafter": has_dspark,
-        "hca_unrotated": (kv_dtype == "i8" and not hca_rotated),
-        "unrotated_hca_i8_kv": (kv_dtype == "i8" and has_dspark and not hca_rotated),
+        "hca_unrotated": (is_ernie_hca and kv_dtype == "i8" and not hca_rotated),
+        "unrotated_hca_i8_kv": (is_ernie_hca and kv_dtype == "i8" and has_dspark and not hca_rotated),
         "host_pool_pages": host_pages,
         "madv_nohugepage": bool(cfg.get("madv-nohugepage", cfg.get("madv_nohugepage", False))),
         "microbatch_dual_trunk_split": bool(cfg.get("bevy-split", cfg.get("microbatch_dual_trunk_split", False))),

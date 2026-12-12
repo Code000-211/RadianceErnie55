@@ -4,20 +4,21 @@ Optimized fork of [Radiance 2.9.0](https://codeberg.org/StillDeadcode/radiance) 
 
 Synthesized, formally verified via Z3 (`0` bit-diffs on Decode/Verify, exact **Ozaki-BF16×3** `FP32 -> 3×BF16` decomposition + `v_wmma_f32_16x16x16_bf16` Prefill fastpaths at `max_ulp = 1`), and hardware-benchmarked with [`radmath`](https://github.com/Code000-211/radiance-rdna4-isa-suite). Full kernel & microbenchmark details live in [`ERNIE55_RDNA4.md`](ERNIE55_RDNA4.md).
 
-### Live Performance on 2× R9700 (`64 GiB` VRAM, `c=1`, `200k` Context)
+### Live Performance on 2× R9700 (`64 GiB` VRAM, `c=1`, `32k–200k` Context)
 
-| Workload (`ernie55-u21.rad`, `c=1`, `max-model-len: 200000`) | Stock Radiance 2.9.0 | **RadianceErnie55 (`TP=2` Optimal)** | Speedup |
+| Workload (`ernie55-u21.rad`, `c=1`, `TP=2` `expert_tiered` PCIe Gen4) | Stock Radiance 2.9.0 | **RadianceErnie55 (`TP=2` Optimal)** | Speedup |
 | :--- | :---: | :---: | :---: |
-| **Prefill `3.3k` (`3,302` tok) Median / Peak** | `522.9 tok/s` (`6.31 s`) | **`1,343.4` / `1,437.4 tok/s` (`2.30 s` best)** | **`2.57×` med / `2.75×` peak** |
-| **Prefill `6.6k` (`6,578` tok) Median / Peak** | `507.0 tok/s` (`12.98 s`) | **`1,374.3` / `1,393.8 tok/s` (`4.72 s` best)** | **`2.71×` (`+171.1%`)** |
-| **Decode (`temp=0`) Peak / Mean** | `138.5` / `99.8 tok/s` | **`149.2` / `102.0 tok/s`** (`0` bit-diff SHA) | **`+7.7%` peak** |
-| **Decode (`temp=1.0, p=0.95, k=20`) Peak / Mean** | `125.2` / `81.8 tok/s` | **`131.6` / `94.0 tok/s`** | **`+14.9%` mean** |
+| **Prefill `2k / 3.3k` (`2,048` / `3,302` tok)** | `522.9 tok/s` | **`1,339.7` / `1,437.4 tok/s`** | **`2.56× – 2.75×`** |
+| **Prefill `4k` (`4,096` tok) Mean** | `~515 tok/s` | **`1,483.7 tok/s`** | **`~2.88×`** |
+| **Prefill `8k` (`8,192` tok) Mean** | `507.0 tok/s` | **`2,061.1 tok/s`** (`prefill-span: 2`) | **`4.07×` (`+306.5%`)** |
+| **Decode (`temp=0`, `4×512` tok) Median / Weighted / Peak** | `61.3` / `66.8` / `138.5 tok/s` | **`69.0` / `73.3` / `149.2 tok/s`** (`0` bit-diff SHA) | **`+12.6%` med** |
+| **Decode (`temp=1.0, p=0.95, k=20`) Median (`512t` / `1024t`) / Weighted / Peak** | — / `74.6` / `81.9` / `125.2 tok/s` | **`80.9` / `76.9` / `83.0` / `131.6 tok/s`** (`acc=0.501`) | **`+8.5%` @ 512t** |
 
 ---
 
 ## Optimal ERNIE-5.5 Configurations (`c=1`, `200k` Context)
 
-### 1. `2× R9700` (`TP=2`, `64 GiB` VRAM, `>= 128–178 GiB` Host RAM)
+### 1. `2× R9700` (`TP=2`, `64 GiB` VRAM, `>= 120–178 GiB` Host RAM)
 File: [`configs/ernie55_2x_r9700_c1_200k.yaml`](configs/ernie55_2x_r9700_c1_200k.yaml)
 
 ```yaml
@@ -25,20 +26,31 @@ server:
   host: 127.0.0.1
   port: 8000
   kernels: libr4d_ernie55,spechub,libavx,libgeneric
+cards: all
+memory:
+  gpu-headroom-mib: 256
 models:
   ernie55-u21:
     model: /path/to/ernie55-u21/ernie55-u21.rad
     tp: 2
     max-model-len: 200000
     max-num-seqs: 1
-    max-num-batched-tokens: 4096
+    max-num-batched-tokens: 8192
     checkpoint-interval: 4096
-    # Default to bf16 KV cache (preserves full DSpark acceptance); set i8 as opt-in for high-concurrency memory saving.
+    prefill-span: 2
+    prefill-span-pass: step
+    prefill-span-first: on
+    prefill-span-min: 0
+    prefill-tail-snapshot: off
+    # Default to bf16 KV cache (preserves full 0.501 DSpark acceptance); set i8 as opt-in for high-concurrency memory saving.
     kv-cache-dtype: bf16
     placement: expert_tiered
+    embedding-placement: ram
     draft-expert-placement: auto
-    host-pool-mib: 112640
-    copyless-residents: true
+    # On >= 144 GiB RAM hosts you can also use host-pool-mib: 112640 + copyless-residents: true
+    host-pool-mib: 92160
+    copyless-residents: false
+    weight-prefetch: off
     weights-disk-tier: false
     tp-wire: exact
     prefix-cache-mib: 0
@@ -52,10 +64,11 @@ models:
 ```
 
 **Why these settings matter:**
-- **`max-num-batched-tokens: 4096` + `checkpoint-interval: 4096`:** Radiance splits prefill steps at the HCA linear-state `checkpoint-interval` (`2048` by default) *before* checking the token budget. Raising both together unlocks full `4096`-token WMMA prefill chunks (cutting PCIe expert streaming passes in half) while Radiance's multilevel arena automatically lends unused activation memory back to the resident VRAM expert slab during Decode.
-- **`placement: expert_tiered` + `copyless-residents: true` + `host-pool-mib: 112640`:** Keeps `~26.48 GiB`/card of trunk + hot experts (`21.20 GiB/card` resident experts after arena compaction) in VRAM and pins the remaining `33.01 GiB`/rank of routed experts in host RAM (`0 B` disk tier, zero device-to-host eviction copies).
-- **`kv-cache-dtype: bf16`:** Preserves full DSpark block-7 draft acceptance (`1.67 GiB` VRAM/card for `200k` context; `kv-cache-dtype: i8` is opt-in for high-concurrency memory savings).
-- **`tp-wire: exact`:** 100% lossless TP AllReduce (uses lossless `coded_u4` DPP16 / exact wire paths).
+- **Fused Push-First `r4dchain_ar_mhc_post_2rank_reg<512, 4>` + `RADIANCE_HCA_SPLITK_MIN_M=8` + `copy2d_vec16_kernel<r4dchain>`:** Overlaps the `32 KiB/row` 4-stream HyperConn residual read directly with PCIe Gen4 P2P AllReduce across all `86` trunk & DSpark junctions (`1,633.7 -> 747.4 µs/pass`, `-886 µs`), enables WMMA split-K attention at `M=8` DSpark verify (`1,339.8 -> 810.8 µs/pass`, `-529 µs`), and eliminates all 6 DSA `hipMemcpy2DAsync` AQL chain breaks (`95.06%` chained trunk PassTape).
+- **`max-num-batched-tokens: 8192` + `checkpoint-interval: 4096` + `prefill-span: 2` (`prefill-span-pass: step`):** Combines full `4096`-token WMMA prefill chunks (`auto_pt = 10` packed-tile trellis decode at `TP=2`) with span-2 step batching to reach **`2,061.1 tok/s` at `8k` prefill** while Radiance's multilevel arena lends unused activation memory back to resident VRAM experts during Decode.
+- **`embedding-placement: ram` + `gpu-headroom-mib: 256` + `weight-prefetch: off`:** Frees `+3.07 GiB` of `640 GB/s` VRAM across both cards for hot routed experts (`~45 GiB` resident VRAM slab) and avoids speculative host-to-device prefetch contention. On `120–128 GiB` RAM servers (`ki01-gpu`), `host-pool-mib: 92160` + `copyless-residents: false` avoids OS page-cache/NUMA contention; on `>= 144 GiB` RAM hosts `host-pool-mib: 112640` + `copyless-residents: true` is equally supported.
+- **`kv-cache-dtype: bf16`:** Preserves full DSpark block-7 draft acceptance (`0.501` vs `0.447` on `i8` KV; `1.67 GiB` VRAM/card for `200k` context).
+- **`tp-wire: exact`:** 100% lossless TP AllReduce (uses `128 KiB` PCIe Gen4 crossover `coded_u4` wire compression for large prefill AllReduces and exact push-first BF16 for decode).
 - **`num-speculative-tokens: 7` + `draft-hybrid: on` + `draft-coupling: on` + `draft-verify: traversal` + `draft-depth: adaptive` (`draft-depth-stop: 0.65`):** Activates the coupled `dspark_walk_topk` (`spechub`) Markov walk with Traversal Verification and confidence-gated adaptive verify depth (`+8.6%` combined decode in official `GGZ14/BetterBench`: `79.1 -> 85.9 tok/s`, `math 104.2 -> 129.0 tok/s`).
 
 ### 2. `4× R9700` (`TP=4`, `128 GiB` VRAM)

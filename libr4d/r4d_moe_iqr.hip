@@ -1016,7 +1016,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     }();
     static const bool dec_map_chain = []() {
         const char* s = std::getenv("RADIANCE_MOE_IQR_DEC_MAP_CHAIN");
-        return s && std::atoi(s) != 0;
+        return !s || std::atoi(s) != 0;
     }();
     static const int env_pack_tiles = []() -> int {
         const char* s = std::getenv("RADIANCE_MOE_IQR_PACK_TILES");
@@ -1070,7 +1070,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
                        (1ull << 32) &&
                    (unsigned long long)Ms * (unsigned long long)as_ld < (1ull << 32) &&
                    a->scratch_bytes >= r4d_moe_blockmap_bytes(capp);
-        const uint32_t auto_pt = (auto_pack_tiles && K >= 1024 && T >= n_expert * 128) ? 10u : kPackTiles;
+        const uint32_t auto_pt = (auto_pack_tiles && K >= 1024 && T >= n_expert * 64) ? 10u : kPackTiles;
         g.pack_tiles = (pin == kPackTiles) ? kPackTiles
                                            : (env_pack_tiles ? (uint32_t)env_pack_tiles : auto_pt);
         int rc;
@@ -1118,7 +1118,7 @@ int64_t moe_iqr_scratch(const RadArgs* a) {
     if (n_expert <= 0 || n_expert > (long long)kMaxExpert || top_k <= 0 || M <= 0) return 0;
     const long long T = M * top_k;
     if (r4d_moe_in_decode_band(T, n_expert)) {
-        if (T >= 128) return r4d_moe_blockmap_bytes(r4d_moe_blockmap_cap(T, n_expert, kRows));
+        if (T >= 64) return r4d_moe_blockmap_bytes(r4d_moe_blockmap_cap(T, n_expert, kRows));
         return 0;
     }
     /* the run map's entries or the packed map's, whichever are more */

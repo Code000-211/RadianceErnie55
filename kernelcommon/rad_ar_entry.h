@@ -1068,9 +1068,10 @@ static int ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world, int
 
     const long long ws_param = pgeti_hi(p, n_p, "world_size", world);
     if (ws_param != world) return RAD_E_SHAPE;
-    if (world != 3 && world != 4) return RAD_E_SHAPE;
+    if (world != 2 && world != 3 && world != 4) return RAD_E_SHAPE;
     const long long wire = pgeti_hi(p, n_p, "wire", 0);
     if (wire != 0 && wire != 6) return RAD_E_UNSUPPORTED;
+    if (world == 2 && (wire != 0 || host)) return RAD_E_UNSUPPORTED;
     if (wire == 6) {
         if (world != 4 || host) return RAD_E_UNSUPPORTED;
         const long long n = pgeti_hi(p, n_p, "n", 0);
@@ -1502,7 +1503,7 @@ static long long ar2_codec_min_bytes(int mode) {
         return v >= 0 ? v : -1LL;
     }();
     if (min_b >= 0) return min_b;
-    return (mode == 2) ? 0LL : 65536LL;
+    return (mode == 2) ? 0LL : 131072LL;
 }
 static int ar2_wht_bits() {
     static const int bits = []() {
@@ -3022,6 +3023,12 @@ extern "C" int RAD_AR_FN(ar_mhc_pcn_4rank_ti8)(long peer_scratch0, long peer_scr
                                         int hc, float eps, float wadd, float mult, int rank,
                                         long stream, int nbt, int drain, int acq, int pub,
                                         long gate, long gate_ctr, long tail_ctr, int chain);
+extern "C" int RAD_AR_FN(ar_mhc_post_2rank)(long peer_scratch, long peer_flags, long my_scratch,
+                                     long my_flags, long seq_ctrs, long slot_stride16, long x,
+                                     long h, long hp, long post, long ptp, long comb, long cbp,
+                                     long out, long op, int M, int n, int hc, long stream,
+                                     int nblocks, int drain, int acq, long gate, long gate_ctr,
+                                     int chain);
 extern "C" int RAD_AR_FN(ar_mhc_post_4rank)(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                      long peer_flags0, long peer_flags1, long peer_flags2,
                                      long my_scratch, long my_flags, long seq_ctrs,
@@ -3272,6 +3279,61 @@ static int ar_mhc_post_wide_launch(const RadArgs* a, RadStream s, int expect_wor
                   (int)rows, (int)n, (int)hc, (int)in->rank, (long)(uintptr_t)s, nblocks,
                   cfgv.drain, cfgv.acq, cfgv.pub, early, early ? in->gate_ctr : 0L, tail_ctr,
                   tail_nbt, chain);
+    if (e != 0) return (e == -4 || e == -8) ? RAD_E_DEVICE : RAD_E_SHAPE;
+    return early ? RAD_LINK_ENDED : RAD_OK;
+}
+
+extern "C" int RAD_AR_FN(rad_ar_mhc_post_2rank)(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 2) return RAD_E_SHAPE;
+    if (in->host) return RAD_E_UNSUPPORTED;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+    if (!a || a->n_t < 5 || !a->t) return RAD_E_INVAL;
+
+    const long n = (long)RAD_AR_FN(geti_or)(a, "n", 0), hc = (long)RAD_AR_FN(geti_or)(a, "hc", 0);
+    if (n <= 0 || n > 16384 || (n % 16) != 0 || hc < 2 || hc > 8) return RAD_E_SHAPE;
+    if ((long)RAD_AR_FN(geti_or)(a, "world_size", in->world) != in->world) return RAD_E_SHAPE;
+    const long wire = (long)RAD_AR_FN(geti_or)(a, "wire", 0);
+    if (wire != 0) return RAD_E_INVAL;
+    if (const char* dt = RAD_AR_FN(gets)(a, "dtype"))
+        if (std::strcmp(dt, "bf16") != 0) return RAD_E_DTYPE;
+
+    const RadTensor &xi = a->t[0], &h = a->t[1], &po = a->t[2], &cb = a->t[3], &o = a->t[4];
+    if (!xi.data || !h.data || !po.data || !cb.data || !o.data) return RAD_E_INVAL;
+    if (xi.dtype != RAD_BF16 || h.dtype != RAD_BF16 || po.dtype != RAD_F32 ||
+        cb.dtype != RAD_F32 || o.dtype != RAD_BF16)
+        return RAD_E_DTYPE;
+    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 64) return RAD_E_SHAPE;
+    const long rows = xi.shape[0];
+    if (rows * n > in->max_numel) return RAD_E_SHAPE;
+
+    auto mat = [](const RadTensor& t, uint32_t dt, long r, long c) {
+        return t.data && t.dtype == dt && t.rank == 2 && t.shape[0] == r && t.shape[1] == c &&
+               t.stride[1] == 1 && t.stride[0] >= c;
+    };
+    if (!mat(xi, RAD_BF16, rows, n) || !mat(h, RAD_BF16, rows, hc * n) ||
+        !mat(po, RAD_F32, rows, hc) || !mat(cb, RAD_F32, rows, hc * hc) ||
+        !mat(o, RAD_BF16, rows, hc * n) || o.data == h.data)
+        return RAD_E_SHAPE;
+    if (xi.stride[0] != n) return RAD_E_STRIDE;
+    if (!RAD_AR_FN(aligned)(xi.data, 16)) return RAD_E_ALIGN;
+
+    RAD_AR_CFG_T cfgv;
+    RAD_AR_FN(cfg_ar)(a, &cfgv);
+    int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : (int)rows;
+    if (nblocks > (int)rows) nblocks = (int)rows;
+    if (nblocks > in->max_blocks) nblocks = in->max_blocks;
+    if (nblocks < 1) nblocks = 1;
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const int chain = RAD_AR_FN(geti_or)(a, "chain", 0) != 0 && RAD_AR_FN(chain_rows_ok)(rows) ? 1 : 0;
+    const int e = RAD_AR_FN(ar_mhc_post_2rank)(
+        in->peer_scratch[0], in->peer_flags[0], in->my_scratch, in->my_flags, in->my_seq,
+        in->slot16, RAD_AR_FN(addr)(&xi), RAD_AR_FN(addr)(&h), (long)h.stride[0],
+        RAD_AR_FN(addr)(&po), (long)po.stride[0], RAD_AR_FN(addr)(&cb), (long)cb.stride[0],
+        RAD_AR_FN(addr)(&o), (long)o.stride[0], (int)rows, (int)n, (int)hc,
+        (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq, early, early ? in->gate_ctr : 0L,
+        chain);
     if (e != 0) return (e == -4 || e == -8) ? RAD_E_DEVICE : RAD_E_SHAPE;
     return early ? RAD_LINK_ENDED : RAD_OK;
 }

@@ -2091,6 +2091,11 @@ static const RadConstraint cArMhcPcn4Ti8[] = {
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
     C_EQ("wire", 6), C_DIV("n", 32), C_GE("n", 128),
 };
+static const RadConstraint cArMhcPost2Exact[] = {
+    C_GE("M", 1),  C_LE("M", 64), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 2), C_P2P,
+    C_EQ("wire", 0),
+};
 static const RadConstraint cArMhcPost3Exact[] = {
     C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 3), C_P2P,
@@ -3678,6 +3683,14 @@ ROW_DEV("ar_mhc_post_collapse_rmsnorm_4rank_ti8", "ar_mhc_post_collapse_rmsnorm"
     "bf16 in and out; two-shot tiered-int8 all-reduce into x, then mhc_post -> mhc_collapse -> rmsnorm into out, xc, y",
     R4D_PRIO_ONLY + 1, cArMhcPcn4Ti8, ROW(tArQ84), nullptr, r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_collapse_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_ar_mhc_post_collapse_rmsnorm, nullptr, nullptr),
 
+ROW_DEV("ar_mhc_post_2rank", "ar_mhc_post", "norm",
+    "the two-rank exact all-reduce of x and mhc_post after it, in one kernel",
+    "exactly 2 ranks, peer-accessible; wire 0 (exact); M 1..64, n a multiple of 16 "
+    "(16..16384) and x unpitched 16-byte aligned; hc 2..8; register-resident word-handshake path "
+    "for n <= 8192 with PCIe link wake; cudagraph-safe",
+    "bf16 in and out; exact fp32 fold into x, then mhc_post into out",
+    R4D_PRIO_ONLY, cArMhcPost2Exact, ROW(tAr), nullptr, r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_2rank, nullptr, nullptr, nullptr, r4d_shape_mhc_post),
+
 ROW_DEV("ar_mhc_post_3rank", "ar_mhc_post", "norm",
     "the three-rank exact all-reduce of x and mhc_post after it, in one kernel",
     "exactly 3 ranks, all peer-accessible; wire 0 (exact); M 1..32, n a multiple of 16 "
@@ -4059,7 +4072,8 @@ extern "C" int rad_kernel_chain(int i) {
         /* ...and its bf16 form (no quantiser) for the bf16 blocks' fold, at the same width */
         "ar_rmsnorm_bf16",
         "ar_mhc_post_collapse_rmsnorm_4rank", "ar_mhc_post_collapse_rmsnorm_4rank_ti8",
-        "ar_mhc_post_3rank", "ar_mhc_post_4rank", "ar_mhc_post_4rank_ti8",
+        "ar_mhc_post_2rank", "ar_mhc_post_3rank", "ar_mhc_post_4rank", "ar_mhc_post_4rank_ti8",
+        "had_quant_act_i8g",
         "ar_mhc_post_collapse_rmsnorm_3rank",
         /* the 31B's full layers: the windowed attention and its merge (r4d_attn_paged_window.hip,
          * at decode heights) and the int8 quantiser before o_proj; h512 at every TP's gqa */
@@ -4319,7 +4333,7 @@ extern "C" int rad_kernel_collective(int i) {
         r4d_rad_ar_twoshot_4rank_ti8, r4d_rad_ar_gather_4rank,
         r4d_rad_ar_hc_write_4rank, r4d_rad_ar_gather_hc_write_4rank,
         r4d_rad_ar_rmsnorm_quant_i8_4rank, r4d_rad_ar_mhc_post_collapse_rmsnorm,
-        r4d_rad_ar_mhc_post_4rank,
+        r4d_rad_ar_mhc_post_2rank, r4d_rad_ar_mhc_post_4rank,
     };
     for (RadLaunchFn f : kReleasing)
         if (k->launch == f) return 2;

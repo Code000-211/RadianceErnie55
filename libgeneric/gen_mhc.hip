@@ -1425,7 +1425,12 @@ static bool mhc_nq_use_128(long rows) {
         if (!s || !*s) return 1;
         return std::atoi(s);
     }();
-    return mode != 0 && rows >= 64;
+    static const long min_r = []() -> long {
+        const char* s = std::getenv("RADIANCE_MHC_NQ_128_MIN");
+        if (!s || !*s) return 64l;
+        return std::atol(s);
+    }();
+    return mode != 0 && rows >= min_r;
 }
 
 int pre_nq_body(const RadArgs* a, RadStream stream) {

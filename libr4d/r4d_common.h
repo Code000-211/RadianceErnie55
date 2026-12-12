@@ -321,7 +321,7 @@ __device__ __forceinline__ uint2 swap16_u2p(uint2 v) {
 // below are those crossovers.
 __host__ __device__ __forceinline__ int r4d_act_threads(int M, int K) {
     if (M <= 32) return 1024;
-    const int lim = K >= 8192 ? (1 << 24) : (K >= 4096 ? 120 : 72);
+    const int lim = K >= 8192 ? 256 : (K >= 4096 ? 120 : 72);
     return M <= lim ? 512 : 256;
 }
 

@@ -458,7 +458,13 @@ constexpr int kHcaPart         = kHcaD + 2;
 constexpr int kHcaSplitMaxRows = 32;
 
 static int hca_splits(long heads) {
-    return (int)std::min(16l, (256 + heads - 1) / heads);
+    static const long num = []() -> long {
+        const char* e = std::getenv("RADIANCE_HCA_SPLITS_NUM");
+        if (!e || !*e) return 512l;
+        long v = std::atol(e);
+        return (v >= 64l && v <= 2048l) ? v : 512l;
+    }();
+    return (int)std::min(16l, (num + heads - 1) / heads);
 }
 
 struct HcaAttnMeta {
@@ -2141,9 +2147,9 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     }();
     static const int splitk_min_m = []() {
         const char* e = std::getenv("RADIANCE_HCA_SPLITK_MIN_M");
-        if (!e || !*e) return 16;
+        if (!e || !*e) return 8;
         int v = std::atoi(e);
-        return (v >= 4 && v <= 64) ? v : 16;
+        return (v >= 4 && v <= 64) ? v : 8;
     }();
     if (splitk_wmma_on && wmma_aligned && M >= splitk_min_m && M <= 64 &&
         (heads == 16 || heads == 32)) {

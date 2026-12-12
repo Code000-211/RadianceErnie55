@@ -1111,13 +1111,13 @@ extern "C" int r4d_rad_vha_finish_had_quant_i8g(const RadArgs* a, RadStream s) {
     if (sc->rank != 2 || sc->shape[0] < M || sc->shape[1] != (heads * hd) / 256 || sc->stride[1] != 1)
         return R4D_NO(RAD_E_SHAPE);
     const bool pbf16 = is_bf16(part);
-    const bool wmma_ok = M >= 64 && (heads == 32 || heads == 16) &&
+    const bool wmma_ok = !r4d_chain_rows_ok(M) && (heads == 32 || heads == 16) &&
                          (((uintptr_t)x->data & 15u) == 0u) && ((x_rs | x_hs) & 7l) == 0l &&
                          (pbf16 ? ((((uintptr_t)part->data & 7u) == 0u) && ((p_rs | p_hs) & 3l) == 0l)
                                 : ((((uintptr_t)part->data & 15u) == 0u) && ((p_rs | p_hs) & 3l) == 0l)) &&
                          (((uintptr_t)q->data & 3u) == 0u) && ((q->stride[0] & 3l) == 0l);
     if (wmma_ok) {
-        const int rpb = (M >= 256) ? 4 : 2;
+        const int rpb = (M >= 256) ? 4 : (M >= 128 ? 2 : 1);
         const dim3 wgrid((uint32_t)(hd / 256), (uint32_t)((M + rpb - 1) / rpb));
         auto emit_w = [&](auto h_tag, auto pb_tag) {
             constexpr int HH = decltype(h_tag)::value;
@@ -1188,14 +1188,14 @@ extern "C" int r4d_rad_vha_finish_gate_had_quant_i8g(const RadArgs* a, RadStream
     if (sc->rank != 2 || sc->shape[0] < M || sc->shape[1] != (heads * hd) / 256 || sc->stride[1] != 1)
         return R4D_NO(RAD_E_SHAPE);
     const bool pbf16 = is_bf16(part);
-    const bool wmma_ok = M >= 64 && (heads == 32 || heads == 16) &&
+    const bool wmma_ok = !r4d_chain_rows_ok(M) && (heads == 32 || heads == 16) &&
                          (((uintptr_t)x->data & 15u) == 0u) && (((uintptr_t)gate->data & 15u) == 0u) &&
                          ((x_rs | x_hs | g_rs | hd) & 7l) == 0l &&
                          (pbf16 ? ((((uintptr_t)part->data & 7u) == 0u) && ((p_rs | p_hs) & 3l) == 0l)
                                 : ((((uintptr_t)part->data & 15u) == 0u) && ((p_rs | p_hs) & 3l) == 0l)) &&
                          (((uintptr_t)q->data & 3u) == 0u) && ((q->stride[0] & 3l) == 0l);
     if (wmma_ok) {
-        const int rpb = 2;
+        const int rpb = (M >= 128) ? 2 : 1;
         const dim3 wgrid((uint32_t)(hd / 256), (uint32_t)((M + rpb - 1) / rpb));
         auto emit_w = [&](auto h_tag, auto pb_tag) {
             constexpr int HH = decltype(h_tag)::value;
