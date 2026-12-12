@@ -1068,9 +1068,10 @@ static int ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world, int
 
     const long long ws_param = pgeti_hi(p, n_p, "world_size", world);
     if (ws_param != world) return RAD_E_SHAPE;
-    if (world != 3 && world != 4) return RAD_E_SHAPE;
+    if (world != 2 && world != 3 && world != 4) return RAD_E_SHAPE;
     const long long wire = pgeti_hi(p, n_p, "wire", 0);
     if (wire != 0 && wire != 6) return RAD_E_UNSUPPORTED;
+    if (world == 2 && (wire != 0 || host)) return RAD_E_UNSUPPORTED;
     if (wire == 6) {
         if (world != 4 || host) return RAD_E_UNSUPPORTED;
         const long long n = pgeti_hi(p, n_p, "n", 0);
@@ -1337,19 +1338,67 @@ extern "C" int RAD_AR_FN(rad_ar_gather_2rank)(const RadArgs* a, RadStream s) {
     long long row = 0, dpitch = 0, spitch = 0;
     int rc = ar_gather_wide_setup(a, 2, &in, &c, &row, &dpitch, &spitch);
     if (rc != RAD_OK) return rc;
+    const long wcap = in->window;
+    if (wcap <= 0) return RAD_E_SHAPE;
+    const long e = in->esize;
+    auto launch_win = [&](long inp, long out, long n, long wrow, long wdp, long wsp) -> int {
+        const long words16 = n * e / 16;
+        int nb = c.nblocks;
+        if (nb > words16) nb = (int)words16;
+        if (nb < 1) nb = 1;
 #if RAD_AR_EXTENDED
-    traffic_all(in, c.numel, kTrGather);
+        traffic_all(in, n, kTrGather);
 #endif
-    RAD_AR_TRY_BEGIN
-        RAD_AR_FN(ar_gather_2rank)(in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags,
-                            in->my_seq, in->slot16, c.inp, c.out, c.numel, in->dtype, in->rank,
-                            (long)row, (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain,
+        RAD_AR_TRY_BEGIN
+            RAD_AR_FN(ar_gather_2rank)(in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags,
+                                in->my_seq, in->slot16, inp, out, n, in->dtype, in->rank,
+                                wrow, (long)(uintptr_t)s, nb, c.nthreads, c.drain,
 #if RAD_AR_EXTENDED
-                            c.acq, (long)dpitch, (long)spitch, in->my_stage);
+                                c.acq, wdp, wsp, in->my_stage);
 #else
-                            c.acq, (long)dpitch, (long)spitch);
+                                c.acq, wdp, wsp);
 #endif
-    RAD_AR_TRY_END("ar_gather_2rank")
+        RAD_AR_TRY_END("ar_gather_2rank")
+        return RAD_OK;
+    };
+    if (c.numel <= wcap) {
+        return launch_win(c.inp, c.out, c.numel, (long)row, (long)dpitch, (long)spitch);
+    }
+    if (row <= 0) {
+        const long align_e = 16 / e;
+        const long step = wcap - (wcap % align_e);
+        if (step <= 0) return RAD_E_SHAPE;
+        for (long off = 0; off < c.numel; off += step) {
+            const long n = (c.numel - off < step) ? (c.numel - off) : step;
+            const int ret = launch_win(c.inp + off * e, c.out + off * e, n, 0L, c.numel, 0L);
+            if (ret != RAD_OK) return ret;
+        }
+        return RAD_OK;
+    }
+    const long sp = spitch > 0 ? (long)spitch : (long)row;
+    const long dp = dpitch > 0 ? (long)dpitch : 2L * (long)row;
+    const long M = c.numel / (long)row;
+    if (row <= wcap) {
+        const long rstep = wcap / (long)row;
+        for (long r0 = 0; r0 < M; r0 += rstep) {
+            const long rm = (M - r0 < rstep) ? (M - r0) : rstep;
+            const int ret = launch_win(c.inp + r0 * sp * e, c.out + r0 * dp * e, rm * (long)row,
+                                       (long)row, (long)dpitch, (long)spitch);
+            if (ret != RAD_OK) return ret;
+        }
+        return RAD_OK;
+    }
+    const long align_e = 16 / e;
+    const long cstep = wcap - (wcap % align_e);
+    if (cstep <= 0) return RAD_E_SHAPE;
+    for (long m = 0; m < M; ++m) {
+        for (long c0 = 0; c0 < (long)row; c0 += cstep) {
+            const long cw = ((long)row - c0 < cstep) ? ((long)row - c0) : cstep;
+            const int ret = launch_win(c.inp + (m * sp + c0) * e, c.out + (m * dp + c0) * e,
+                                       cw, 0L, (long)row, 0L);
+            if (ret != RAD_OK) return ret;
+        }
+    }
     return RAD_OK;
 }
 
@@ -1649,60 +1698,72 @@ extern "C" int RAD_AR_FN(rad_ar_oneshot_2rank_wht6)(const RadArgs* a, RadStream 
      * wire. */
     const long long floor_b = RAD_AR_FN(pgeti_or)(a->p, a->n_p, "min_bytes", RAD_AR_SYM(AR_WHT6_MIN_BYTES));
     const long long msg_b   = (long long)c.numel * c.in->esize;
+    const long wcap = ar_window_elems(c.in);
+    if (wcap <= 0) return RAD_E_SHAPE;
+    const long e = c.in->esize;
     if (group <= 0 || c.numel % group || msg_b < floor_b) {
+        for (long off = 0; off < c.numel; off += wcap) {
+            const long n = c.numel - off < wcap ? c.numel - off : wcap;
 #if RAD_AR_EXTENDED
-        traffic_all(c.in, c.numel, kTrOneShot);
+            traffic_all(c.in, n, kTrOneShot);
 #endif
-        RAD_AR_TRY_BEGIN
-            RAD_AR_FN(ar_oneshot_2rank_exact)(c.in->peer_scratch[0], c.in->my_scratch,
-                                       c.in->peer_flags[0], c.in->my_flags, c.in->my_seq,
-                                       c.in->slot16, c.inp, c.out, c.numel, c.in->dtype,
+            RAD_AR_TRY_BEGIN
+                RAD_AR_FN(ar_oneshot_2rank_exact)(c.in->peer_scratch[0], c.in->my_scratch,
+                                           c.in->peer_flags[0], c.in->my_flags, c.in->my_seq,
+                                           c.in->slot16, c.inp + off * e, c.out + off * e, n,
+                                           c.in->dtype,
 #if RAD_AR_EXTENDED
-                                       (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                                       c.in->my_stage, ar_chain(a, c.numel));
+                                           (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
+                                           c.in->my_stage, ar_chain(a, n));
 #else
-                                       (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq);
+                                           (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq);
 #endif
-        RAD_AR_TRY_END("ar_oneshot_2rank_exact")
+            RAD_AR_TRY_END("ar_oneshot_2rank_exact")
+        }
         return RAD_OK;
     }
 
+    const long wcap_g = (wcap / group) * group;
+    if (wcap_g <= 0) return RAD_E_SHAPE;
     RAD_AR_CFG_T cfgv;
     RAD_AR_FN(cfg_ar)(a, &cfgv);
-    if (cfgv.nblocks <= 0) {
-        int nb = nb_for((long)msg_b / 16, RAD_AR_SYM(AR_WHT6_NB_CAP));
-        if (nb > c.in->max_blocks) nb = c.in->max_blocks;
-        c.nblocks = nb;
-    }
-
+    for (long off = 0; off < c.numel; off += wcap_g) {
+        const long n = c.numel - off < wcap_g ? c.numel - off : wcap_g;
+        int nb_use = c.nblocks;
+        if (cfgv.nblocks <= 0) {
+            int nb = nb_for(n * e / 16, RAD_AR_SYM(AR_WHT6_NB_CAP));
+            if (nb > c.in->max_blocks) nb = c.in->max_blocks;
+            nb_use = nb;
+        }
 #if RAD_AR_EXTENDED
-    if (ar2_wht_bits() == 12 &&
-        r4d_ar_wht12_2rank_ok(c.numel, c.in->dtype, c.in->slot_bytes)) {
-        traffic_all(c.in, c.numel, kTrLossy, 49, 64);
+        if (ar2_wht_bits() == 12 &&
+            r4d_ar_wht12_2rank_ok(n, c.in->dtype, c.in->slot_bytes)) {
+            traffic_all(c.in, n, kTrLossy, 49, 64);
+            RAD_AR_TRY_BEGIN
+                r4d_ar_oneshot_2rank_wht12(
+                    c.in->peer_scratch[0], c.in->my_scratch,
+                    c.in->peer_flags[0], c.in->my_flags, c.in->my_seq,
+                    c.in->slot_bytes, c.inp + off * e, c.out + off * e, n, c.in->dtype,
+                    c.in->rank, (long)(uintptr_t)s, nb_use, c.nthreads, c.drain, c.acq,
+                    c.in->my_stage, ar_chain(a, n));
+            RAD_AR_TRY_END("ar_oneshot_2rank_wht12")
+            continue;
+        }
+        traffic_all(c.in, n, kTrLossy, 6, 8 * c.in->esize);
+#endif
         RAD_AR_TRY_BEGIN
-            r4d_ar_oneshot_2rank_wht12(
-                c.in->peer_scratch[0], c.in->my_scratch,
-                c.in->peer_flags[0], c.in->my_flags, c.in->my_seq,
-                c.in->slot_bytes, c.inp, c.out, c.numel, c.in->dtype,
-                c.in->rank, (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                c.in->my_stage, ar_chain(a, c.numel));
-        RAD_AR_TRY_END("ar_oneshot_2rank_wht12")
-        return RAD_OK;
-    }
-    traffic_all(c.in, c.numel, kTrLossy, 6, 8 * c.in->esize);
-#endif
-    RAD_AR_TRY_BEGIN
-        RAD_AR_FN(ar_oneshot_2rank_wht6)(c.in->peer_scratch[0], c.in->my_scratch,
-                                  c.in->peer_flags[0], c.in->my_flags, c.in->my_seq,
-                                  c.in->locpack, c.in->slot_bytes, c.in->slot_bytes / 2,
-                                  c.inp, c.out, c.numel, c.in->dtype,
+            RAD_AR_FN(ar_oneshot_2rank_wht6)(c.in->peer_scratch[0], c.in->my_scratch,
+                                      c.in->peer_flags[0], c.in->my_flags, c.in->my_seq,
+                                      c.in->locpack, c.in->slot_bytes, c.in->slot_bytes / 2,
+                                      c.inp + off * e, c.out + off * e, n, c.in->dtype,
 #if RAD_AR_EXTENDED
-                                  (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                                  c.in->my_stage);
+                                      (long)(uintptr_t)s, nb_use, c.nthreads, c.drain, c.acq,
+                                      c.in->my_stage);
 #else
-                                  (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq);
+                                      (long)(uintptr_t)s, nb_use, c.nthreads, c.drain, c.acq);
 #endif
-    RAD_AR_TRY_END("ar_oneshot_2rank_wht6")
+        RAD_AR_TRY_END("ar_oneshot_2rank_wht6")
+    }
     return RAD_OK;
 }
 
@@ -3022,6 +3083,12 @@ extern "C" int RAD_AR_FN(ar_mhc_pcn_4rank_ti8)(long peer_scratch0, long peer_scr
                                         int hc, float eps, float wadd, float mult, int rank,
                                         long stream, int nbt, int drain, int acq, int pub,
                                         long gate, long gate_ctr, long tail_ctr, int chain);
+extern "C" int RAD_AR_FN(ar_mhc_post_2rank)(long peer_scratch, long peer_flags, long my_scratch,
+                                     long my_flags, long seq_ctrs, long slot_stride16, long x,
+                                     long h, long hp, long post, long ptp, long comb, long cbp,
+                                     long out, long op, int M, int n, int hc, long stream,
+                                     int nblocks, int drain, int acq, long gate, long gate_ctr,
+                                     int chain);
 extern "C" int RAD_AR_FN(ar_mhc_post_4rank)(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                      long peer_flags0, long peer_flags1, long peer_flags2,
                                      long my_scratch, long my_flags, long seq_ctrs,
@@ -3272,6 +3339,64 @@ static int ar_mhc_post_wide_launch(const RadArgs* a, RadStream s, int expect_wor
                   (int)rows, (int)n, (int)hc, (int)in->rank, (long)(uintptr_t)s, nblocks,
                   cfgv.drain, cfgv.acq, cfgv.pub, early, early ? in->gate_ctr : 0L, tail_ctr,
                   tail_nbt, chain);
+    if (e != 0) return (e == -4 || e == -8) ? RAD_E_DEVICE : RAD_E_SHAPE;
+    return early ? RAD_LINK_ENDED : RAD_OK;
+}
+
+extern "C" int RAD_AR_FN(rad_ar_mhc_post_2rank)(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 2) return RAD_E_SHAPE;
+    if (in->host) return RAD_E_UNSUPPORTED;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+    if (!a || a->n_t < 5 || !a->t) return RAD_E_INVAL;
+
+    const long n = (long)RAD_AR_FN(geti_or)(a, "n", 0), hc = (long)RAD_AR_FN(geti_or)(a, "hc", 0);
+    if (n <= 0 || n > 16384 || (n % 16) != 0 || hc < 2 || hc > 8) return RAD_E_SHAPE;
+    if ((long)RAD_AR_FN(geti_or)(a, "world_size", in->world) != in->world) return RAD_E_SHAPE;
+    const long wire = (long)RAD_AR_FN(geti_or)(a, "wire", 0);
+    if (wire != 0) return RAD_E_INVAL;
+    if (const char* dt = RAD_AR_FN(gets)(a, "dtype"))
+        if (std::strcmp(dt, "bf16") != 0) return RAD_E_DTYPE;
+
+    const RadTensor &xi = a->t[0], &h = a->t[1], &po = a->t[2], &cb = a->t[3], &o = a->t[4];
+    if (!xi.data || !h.data || !po.data || !cb.data || !o.data) return RAD_E_INVAL;
+    if (xi.dtype != RAD_BF16 || h.dtype != RAD_BF16 || po.dtype != RAD_F32 ||
+        cb.dtype != RAD_F32 || o.dtype != RAD_BF16)
+        return RAD_E_DTYPE;
+    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 64) return RAD_E_SHAPE;
+    const long rows = xi.shape[0];
+    if (rows * n > in->max_numel) return RAD_E_SHAPE;
+
+    auto mat = [](const RadTensor& t, uint32_t dt, long r, long c) {
+        return t.data && t.dtype == dt && t.rank == 2 && t.shape[0] == r && t.shape[1] == c &&
+               t.stride[1] == 1 && t.stride[0] >= c;
+    };
+    if (!mat(xi, RAD_BF16, rows, n) || !mat(h, RAD_BF16, rows, hc * n) ||
+        !mat(po, RAD_F32, rows, hc) || !mat(cb, RAD_F32, rows, hc * hc) ||
+        !mat(o, RAD_BF16, rows, hc * n) || o.data == h.data)
+        return RAD_E_SHAPE;
+    if (xi.stride[0] != n) return RAD_E_STRIDE;
+    if (!RAD_AR_FN(aligned)(xi.data, 16)) return RAD_E_ALIGN;
+
+    RAD_AR_CFG_T cfgv;
+    RAD_AR_FN(cfg_ar)(a, &cfgv);
+    int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : (int)rows;
+    if (nblocks > (int)rows) nblocks = (int)rows;
+    if (nblocks > in->max_blocks) nblocks = in->max_blocks;
+    if (nblocks < 1) nblocks = 1;
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const int chain = RAD_AR_FN(geti_or)(a, "chain", 0) != 0 && RAD_AR_FN(chain_rows_ok)(rows) ? 1 : 0;
+#if RAD_AR_EXTENDED
+    traffic_uncounted_rank();
+#endif
+    const int e = RAD_AR_FN(ar_mhc_post_2rank)(
+        in->peer_scratch[0], in->peer_flags[0], in->my_scratch, in->my_flags, in->my_seq,
+        in->slot16, RAD_AR_FN(addr)(&xi), RAD_AR_FN(addr)(&h), (long)h.stride[0],
+        RAD_AR_FN(addr)(&po), (long)po.stride[0], RAD_AR_FN(addr)(&cb), (long)cb.stride[0],
+        RAD_AR_FN(addr)(&o), (long)o.stride[0], (int)rows, (int)n, (int)hc,
+        (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq, early, early ? in->gate_ctr : 0L,
+        chain);
     if (e != 0) return (e == -4 || e == -8) ? RAD_E_DEVICE : RAD_E_SHAPE;
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
@@ -3689,10 +3814,12 @@ extern "C" int RAD_AR_FN(ar_init_windows)(RadInitFn init) {
 extern "C" int RAD_AR_FN(ar_row_decl_ok)(RadInitFn init, RadLaunchFn launch) {
     if (!RAD_AR_FN(ar_init_windows)(init)) return 1;
     return launch == RAD_AR_FN(rad_ar_oneshot_2rank_exact) ||
+           launch == RAD_AR_FN(rad_ar_oneshot_2rank_wht6) ||
            launch == RAD_AR_FN(rad_ar_oneshot_3rank_exact) ||
            launch == RAD_AR_FN(rad_ar_oneshot_4rank_exact) ||
            launch == RAD_AR_FN(rad_ar_twoshot_4rank_exact) ||
            launch == RAD_AR_FN(rad_ar_twoshot_4rank_ti8) ||
+           launch == RAD_AR_FN(rad_ar_gather_2rank) ||
            launch == RAD_AR_FN(rad_ar_gather_4rank) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_quant_fp8) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g) ||

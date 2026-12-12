@@ -1626,4 +1626,31 @@ TEST(ernie55_width_split_tp2_tp4_and_persist_shrink_opt_out) {
     }
 }
 
+TEST(ernie55_tp2_ar_mhc_post_fuses_86_collectives_up_to_m64) {
+    MetaKV mk = ernie55_meta();
+    RadBuilder b;
+    ernie55_encs(b);
+    RadBuildCtx ctx = ernie55_ctx(0, 2, 128, 4096);
+    ctx.attn_shard = 1;
+    ctx.trunk_shard = 1;
+    REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+    CHECK_EQ(count_op(b, "ar_mhc_post"), 2);
+
+    auto dec = kit(b, { 1 }, {});
+    auto m64 = kit(b, {}, { 64 });
+    auto m96 = kit(b, {}, { 96 });
+    auto ctxs = run_passes(b, ernie55::step, { dec.get(), m64.get(), m96.get() }, 0, 2);
+    CHECK_PASSES(b, ctxs);
+
+    auto count_amp = [&](size_t idx) {
+        int n = 0;
+        for (const RecIssue& is : ctxs[idx]->issues)
+            if (b.op_of(is.op)->op == "ar_mhc_post") ++n;
+        return n;
+    };
+    CHECK_EQ(count_amp(0), 86);
+    CHECK_EQ(count_amp(1), 86);
+    CHECK_EQ(count_amp(2), 0);
+}
+
 RAD_TEST_MAIN()
