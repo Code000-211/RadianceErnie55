@@ -4134,7 +4134,7 @@ static void dspark_walk_topk_case(const Plugin& pl) {
                         if (step == 0) absent(hts[2]);
                         if (!use_mm) { absent(hts[5]); absent(hts[6]); }
                         std::vector<RadParam> rps = {
-                            PI("M", S), PI("step", step), PI("steps", steps), PI("top_k", top_k),
+                            PI("M", Smax), PI("step", step), PI("steps", steps), PI("top_k", top_k),
                             PI("rank", R), PI("n_vocab", V), PI("N", N), PI("vocab_off", voff),
                             PI("anchor_stride", steps), PS("dtype", "f32"),
                             PI("form", 0), PI("succ_sharded", succ_sharded)
@@ -4162,7 +4162,7 @@ static void dspark_walk_topk_case(const Plugin& pl) {
                                 if (step == 0) absent(dts[2]);
                                 if (!use_mm) { absent(dts[5]); absent(dts[6]); }
                                 std::vector<RadParam> dps = {
-                                    PI("M", S), PI("step", step), PI("steps", steps), PI("top_k", top_k),
+                                    PI("M", Smax), PI("step", step), PI("steps", steps), PI("top_k", top_k),
                                     PI("rank", R), PI("n_vocab", V), PI("N", N), PI("vocab_off", voff),
                                     PI("anchor_stride", steps), PS("dtype", "f32"),
                                     PI("form", form), PI("succ_sharded", succ_sharded)
