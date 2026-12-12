@@ -1041,7 +1041,8 @@ int ref_dspark_walk_topk(const RadArgs* a, RadStream) {
         astr < 1)
         return RAD_E_SHAPE;
 
-    const int64_t M = p_int(a, "M", idx->rank >= 1 ? idx->shape[0] : 0);
+    const int64_t live_m = idx->rank >= 2 ? idx->shape[0] : (top_k > 0 ? numel(idx) / top_k : 0);
+    const int64_t M = band_rows(live_m, p_int(a, "M", 0));
     if (M < 1) return RAD_E_SHAPE;
     if (step > 0 && !prev) return RAD_E_INVAL;
 

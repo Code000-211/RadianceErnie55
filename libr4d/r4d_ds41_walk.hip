@@ -679,9 +679,9 @@ extern "C" int r4d_rad_dspark_walk_topk(const RadArgs* a, RadStream stream) {
         return R4D_NO(RAD_E_SHAPE);
     const long long M_t = idx->shape[0];
     const long long M_p = r4d_geti_or(a, "M", M_t);
-    if (M_p < 1 || M_p > INT_MAX / steps || M_t < M_p || val->shape[0] < M_p)
+    if (M_p < 1 || M_p > INT_MAX / steps || M_t < 1 || M_t > M_p || val->shape[0] < M_t)
         return R4D_NO(RAD_E_SHAPE);
-    const long long S = M_p;
+    const long long S = M_t;
     const long long ipitch = r4d_row_pitch(idx), vpitch = r4d_row_pitch(val);
     if (ipitch < top_k || vpitch < top_k) return R4D_NO(RAD_E_SHAPE);
 

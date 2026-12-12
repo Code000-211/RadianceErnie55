@@ -1280,6 +1280,7 @@ TEST(ernie55_dspark_coupled_numerical_execution_libref_and_spechub) {
                         RadTensor prev_t = l == 0 ? RadTensor{} : mk_tens(prev.data(), RAD_I32, { S });
                         RadTensor pair_t = world > 1 ? mk_tens(pairs.data(), RAD_F32, { S, kTopK, 2 })
                                                      : RadTensor{};
+                        /* Compiled band ceiling M = 8 (max-num-seqs = 8) with live rows S in {1, 3}. */
                         REQUIRE_EQ(call_op(fn_wtopk,
                             { mk_tens(dlog_shard.data(), RAD_F32, { S * kSteps, N }),
                               mk_tens(anchor.data(), RAD_I32, { S * kSteps }),
@@ -1291,11 +1292,30 @@ TEST(ernie55_dspark_coupled_numerical_execution_libref_and_spechub) {
                               mk_tens(tidx.data(), RAD_I32, { S, kTopK }),
                               mk_tens(tval.data(), RAD_F32, { S, kTopK }),
                               pair_t },
-                            { mk_pi("M", S), mk_pi("step", l), mk_pi("steps", kSteps),
+                            { mk_pi("M", 8), mk_pi("step", l), mk_pi("steps", kSteps),
                               mk_pi("top_k", kTopK), mk_pi("rank", kR), mk_pi("n_vocab", kV),
                               mk_pi("N", N), mk_pi("vocab_off", voff), mk_pi("anchor_stride", kSteps),
                               mk_ps("dtype", "f32"), mk_pi("form", 0), mk_pi("succ_sharded", 1) }),
                             RAD_OK);
+                        if (S == 3 && l == 0 && r == 0) {
+                            /* Live rows S = 3 exceeding band ceiling M = 2 must be rejected. */
+                            CHECK_EQ(call_op(fn_wtopk,
+                                { mk_tens(dlog_shard.data(), RAD_F32, { S * kSteps, N }),
+                                  mk_tens(anchor.data(), RAD_I32, { S * kSteps }),
+                                  prev_t,
+                                  mk_tens(w1.data(), RAD_BF16, { kV, kR }),
+                                  mk_tens(w2.data() + voff * kR, RAD_BF16, { N, kR }),
+                                  mk_tens((void*)mm_r, RAD_F32, { 4 }),
+                                  mk_tens((void*)mm_t, RAD_F32, { 4 }),
+                                  mk_tens(tidx.data(), RAD_I32, { S, kTopK }),
+                                  mk_tens(tval.data(), RAD_F32, { S, kTopK }),
+                                  pair_t },
+                                { mk_pi("M", 2), mk_pi("step", l), mk_pi("steps", kSteps),
+                                  mk_pi("top_k", kTopK), mk_pi("rank", kR), mk_pi("n_vocab", kV),
+                                  mk_pi("N", N), mk_pi("vocab_off", voff), mk_pi("anchor_stride", kSteps),
+                                  mk_ps("dtype", "f32"), mk_pi("form", 0), mk_pi("succ_sharded", 1) }),
+                                RAD_E_SHAPE);
+                        }
                         if (world > 1) {
                             for (int64_t s = 0; s < S; ++s)
                                 std::memcpy(&gath[(size_t)((s * world + r) * kTopK * 2)],
